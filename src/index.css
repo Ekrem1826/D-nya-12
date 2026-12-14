@@ -105,3 +105,19 @@ canvas {
   .ff-dock>div {display:grid;grid-template-columns:1fr 1.2fr;align-items:center}
   .ff-tools>div:last-child {flex-wrap:wrap}
 }
+
+.ff-training {flex:none;width:min(100%,640px);background:#102037;padding:10px 14px;color:#ecf6ff;font-size:12px;font-weight:700}
+.ff-training div {display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ff-training b {color:#ffcf5a}
+.ff-training button {flex:1;min-height:44px;margin-top:9px;background:#203850;border-radius:12px;}
+.ff-training button[aria-pressed=true] {color:#102037;background:#ffcf5a;}
+.ff-power {position:absolute;z-index:30;bottom:10px;left:50%;transform:translateX(-50%);
+  display:flex;align-items:center;gap:9px;background:#071222ed;padding:4px 5px 4px 12px;border-radius:14px;
+  font-size:12px;font-weight:850;pointer-events:none;}
+.ff-power button {pointer-events:auto;white-space:nowrap;min-height:39px;}
+.ff-power meter {width:clamp(70px,24vw,125px);height:18px;accent-color:#ffcf5a}
+.ff-power meter::-webkit-meter-optimum-value {background:#ffcf5a}
+.ff-power>span {width:36px;text-align:right}
+.ff-penalty {display:grid;place-items:center;font-size:10px;font-weight:900;line-height:1;color:#fff}
+.ff-penalty[aria-label="Gol"]::before {content:'✓'}
+.ff-penalty[aria-label="Kaçtı"]::before {content:'×'}

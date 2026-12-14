@@ -2167,6 +2167,12 @@ export class Pitch3DSceneController {
     const ballMesh = new THREE.Mesh(ballGeo, ballMat);
     ballMesh.castShadow = !this.isSoftwareGl;
     ballMesh.position.set(0, BALL_RADIUS * 1.02, 0);
+    // Contrasting edge where the ball crosses a white marking, goal net or bright kit.
+    const edge = new THREE.Mesh(ballGeo, new THREE.MeshBasicMaterial({
+      color: 0x09162b, side: THREE.BackSide, toneMapped: false,
+    }));
+    edge.scale.setScalar(1.14);
+    ballMesh.add(edge);
     this.scene.add(ballMesh);
 
     const shadowGeo = new THREE.PlaneGeometry(BALL_RADIUS * 3.6, BALL_RADIUS * 3.6);
@@ -2428,18 +2434,18 @@ export class Pitch3DSceneController {
       this.sunLight.position.set(220, 520, 180);
       this.hemiLight.color.setHex(0xe0f2fe);
       this.hemiLight.groundColor.setHex(0x14532d);
-      this.hemiLight.intensity = 1.05;
+      this.hemiLight.intensity = 1.23;
       for (const p of this.floodlightPanels) p.emissiveIntensity = 0.25;
     } else if (stadiumTime === 'dusk') {
       const sky = new THREE.Color(0x1e1b4b);
       this.scene.background = sky;
       this.scene.fog = new THREE.FogExp2(0x432a48, 0.00024);
-      this.sunLight.color.setHex(0xfb923c);
-      this.sunLight.intensity = 2.6;
+      this.sunLight.color.setHex(0xffbb86);
+      this.sunLight.intensity = 2.92;
       this.sunLight.position.set(-280, 340, 140);
-      this.hemiLight.color.setHex(0xfdba74);
+      this.hemiLight.color.setHex(0xc4deff);
       this.hemiLight.groundColor.setHex(0x1e1b4b);
-      this.hemiLight.intensity = 0.85;
+      this.hemiLight.intensity = 1.52;
       for (const p of this.floodlightPanels) p.emissiveIntensity = 1.6;
     } else {
       // night
@@ -2447,11 +2453,11 @@ export class Pitch3DSceneController {
       this.scene.background = sky;
       this.scene.fog = new THREE.FogExp2(0x081831, 0.00026);
       this.sunLight.color.setHex(0xf8fafc);
-      this.sunLight.intensity = 2.65;
+      this.sunLight.intensity = 3.18;
       this.sunLight.position.set(160, 460, 200);
       this.hemiLight.color.setHex(0x9dcaff);
       this.hemiLight.groundColor.setHex(0x0f291e);
-      this.hemiLight.intensity = 0.82;
+      this.hemiLight.intensity = 1.17;
       for (const p of this.floodlightPanels) p.emissiveIntensity = 2.5;
     }
   }
@@ -2511,6 +2517,11 @@ export class Pitch3DSceneController {
       this.renderer.setPixelRatio(1);
       this.renderer.shadowMap.enabled = false;
       this.sunLight.castShadow = false;
+      if (this.turfMesh) {
+        const mat = this.turfMesh.material as THREE.MeshStandardMaterial;
+        mat.bumpMap = null;
+        mat.needsUpdate = true;
+      }
       if (this.crowdMesh) {
         this.crowdMesh.count = Math.floor(this.crowdCount * 0.5);
       }
@@ -3168,7 +3179,8 @@ export class Pitch3DSceneController {
       scorerDisk,
       cameraMode,
       cameraShake,
-      safeDt
+      safeDt,
+      !!freeKickTarget?.active
     );
 
     this.renderer.render(this.scene, this.camera);
@@ -3357,7 +3369,8 @@ export class Pitch3DSceneController {
     scorerDisk: Disk | null,
     cameraMode: CameraViewMode,
     cameraShake: number,
-    dt: number
+    dt: number,
+    isFreeKick: boolean
   ): void {
     // Frame the entire pitch + both goals + bottom goalkeeper with extra bottom clearance on mobile portrait
     const aspect = this.camera.aspect || 1;
@@ -3486,6 +3499,14 @@ export class Pitch3DSceneController {
       targetY = distance * Math.cos(tilt);
       targetZ = shift + distance * Math.sin(tilt);
     }
+    if (isFreeKick && cameraMode === 'broadcast' && phase !== 'goal_pause') {
+      // Frame only the attacking half, including the most distant shooter and both posts.
+      const distance = fitPitch(aspect, this.camera.fov, 174, 228, .71, 49, 0) / zoomDiv;
+      lookX = targetX = lookY = 0;
+      lookZ = -155;
+      targetZ = lookZ + Math.sin(.71) * distance;
+      targetY = Math.cos(.71) * distance;
+    }
     if (this.initialFrame) {
       this.camPos.set(targetX,targetY,targetZ);
       this.camLookAt.set(lookX,lookY,lookZ);
@@ -3549,11 +3570,13 @@ export class Pitch3DSceneController {
       this.jumbotronTexture.dispose();
       this.jumbotronTexture = null;
     }
+    this.sunLight.shadow.dispose();
     this.environmentTarget?.dispose();
     this.turfBumpMap?.dispose();
     this.pmremGenerator.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
+    this.renderer.forceContextLoss();
   }
 }
 

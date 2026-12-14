@@ -24,7 +24,9 @@ const save = () => page.evaluate(key => localStorage.getItem(key), saveKey);
 const button = name => page.getByRole('button',{name,exact:typeof name === 'string'});
 const tap = name => button(name).tap();
 const snap = async name => {
-  const image = await page.screenshot({type:'jpeg',quality:78,path:'mobile/screens/'+name+'.jpg'});
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(450);
+  const image = await page.screenshot({animations:'disabled',type:'jpeg',quality:78,path:'mobile/screens/'+name+'.jpg'});
   if (process.env.REVIEW_THUMBNAILS === '1') {
     for (const chunk of image.toString('base64').match(/.{1,3000}/g)) console.log('FRAME_'+name+' '+chunk);
   }
@@ -43,6 +45,13 @@ mkdirSync('mobile/screens',{recursive:true});
 try {
   await page.goto(pathToFileURL('mobile/index.html').href);
   await page.locator('.ff-home').waitFor();
+  const cta = page.locator('.ff-play > .ff-main');
+  await cta.waitFor();
+  const visible = await cta.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+  });
+  assert.ok(visible, 'Tournament button must be unobstructed');
   await snap('menu');
   for (const [width,height] of [[320,568],[360,740],[412,915],[1024,768]]) {
     await page.setViewportSize({width,height});
@@ -72,6 +81,7 @@ try {
   assert.equal(JSON.parse(before).myTeamId,16);
   console.log('Offline boot, responsive menu, settings, native back and tournament creation passed');
   await tap(/İki kişilik/);
+  await snap('local');
   await page.getByText(/Kamera Davranışı/).waitFor();
   await back();
   await tap(/Hızlı maç/);
@@ -82,14 +92,35 @@ try {
   await fits('.ff-scoreline');
   assert.ok((await page.locator('.ff-match canvas').boundingBox()).height > 350);
   await snap('match');
+  const board = await page.locator('.ff-match canvas').boundingBox();
+  const x = board.x + .5 * board.width, y = board.y + .52 * board.height;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x+6, y+52, { steps:3 });
+  await page.locator('.ff-power').waitFor();
+  assert.ok(await page.locator('meter').evaluate(el => el.value > 0));
+  await page.mouse.up();
+  await page.locator('.ff-power').waitFor({state:'hidden'});
   await tap('Kamera açısını değiştir');
   await page.evaluate(() => window.dispatchEvent(new Event('fiske-suspend')));
   await quit();
   assert.equal(await save(), before);
   console.log('Quick match, WebGL, camera change, suspend and tournament isolation passed');
+  await tap('Ayarlar');
+  await tap('Gece');
+  await tap('Orta');
+  await back();
+  await tap(/İki kişilik/);
+  await tap('Maçı Başlat');
+  await page.locator('.ff-match canvas').waitFor();
+  await snap('night');
+  await back();
+  await quit();
+  assert.equal(await save(),before);
   await tap(/Frikik/);
   await page.locator('.ff-match canvas').waitFor();
   await page.getByText(/Sol Falso/).tap();
+  await snap('training');
   await back();
   await quit();
   assert.equal(await save(),before);

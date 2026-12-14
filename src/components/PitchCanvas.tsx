@@ -534,6 +534,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartZoomRef = useRef<number>(1.0);
   const [zoomIndicator, setZoomIndicator] = useState<number | null>(null);
+  const powerMeter = useRef<HTMLMeterElement>(null);
+  const powerLabel = useRef<HTMLSpanElement>(null);
   const [dragCancelUi, setDragCancelUi] = useState<{
     active: boolean;
     inCancelZone: boolean;
@@ -690,6 +692,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const selectClosestPlayer = useCallback(() => {
     const g = gameRef.current;
     const activeTeam = g.turn;
+    if (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== null) {
+      updateSelectedPlayer(g.passReceiverPlayerIndex, true);
+      return;
+    }
     const closest = findClosestPlayerToBall(g.disks, activeTeam);
     const idx = closest ? closest.playerIndex : teamSizeRef.current - 1;
     updateSelectedPlayer(idx, false);
@@ -938,7 +944,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setTurnTimeLeft(25);
       updateSelectedPlayer(shooterLocalIdx, true);
       setStatusMessage(
-        `🎯 Atış ${shotIndex + 1}/10 (${scenario.label}) — Falso seçin ve parmağınızı çekip bırakarak hedefe vurun!`
+        `${scenario.label} · Geri çek ve bırak`
       );
     },
     [updateSelectedPlayer]
@@ -2977,16 +2983,19 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
       sound.stopAmbience();
     };
-    const handleVisibilityChange = () => {
+    const resumeAudio = () => {
       resetTimingAccumulators();
+      if (!document.hidden && settingsRef.current.musicEnabled) sound.startAmbience();
+    };
+    const handleVisibilityChange = () => {
       if (document.hidden) suspend();
-      else if (settingsRef.current.musicEnabled) sound.startAmbience();
+      else resumeAudio();
     };
     window.addEventListener('fiske-suspend', suspend);
     let lastPaint = -Infinity;
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', resetTimingAccumulators);
+    window.addEventListener('focus', resumeAudio);
     window.addEventListener('blur', resetTimingAccumulators);
 
     const loop = (now: number) => {
@@ -3022,7 +3031,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       cancelAnimationFrame(animationFrameId);
       window.removeEventListener('fiske-suspend', suspend);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', resetTimingAccumulators);
+      window.removeEventListener('focus', resumeAudio);
       window.removeEventListener('blur', resetTimingAccumulators);
     };
   }, [
@@ -3166,30 +3175,23 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const slots = activeTeam === 0 ? mySlotsRef.current : oppSlotsRef.current;
     const { x, y } = getPitchCoords(e);
 
-    // Check if the user tapped one of their own players on the pitch (including goalkeeper, within d.r + 24)
-    for (let i = 0; i < tSize; i++) {
+    // Several touch targets can overlap. Pick the nearest eligible player, not the first in array order.
+    let nearest = -1;
+    let nearestDistance = Infinity;
+    for (let i = 0; i < tSize && !isFreeKickModeRef.current; i++) {
       const d = g.disks[teamOffset + i];
-      if (!d) continue;
-      if (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== i) continue;
+      if (!d || (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== i)) continue;
       const dist = Math.hypot(x - d.x, y - d.y);
-      if (dist <= d.r + 24) {
-        updateSelectedPlayer(i, true);
-        g.isDragging = true;
-        g.dragStartX = x;
-        g.dragStartY = y;
-        g.dragStartClientX = e.clientX;
-        g.dragStartClientY = e.clientY;
-        g.dragCurrentX = x;
-        g.dragCurrentY = y;
-        setDragCancelUi({ active: true, inCancelZone: true });
-        const slot = slots[i];
-        setStatusMessage(
-          `${slot.number} ${slot.name} (${slot.roleTitle}) seçildi — Geriye çekip bırakarak vurun!`
-        );
-        sound.playSelection();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        return;
+      if (dist <= d.r + 24 && dist < nearestDistance) {
+        nearest = i;
+        nearestDistance = dist;
       }
+    }
+    if (nearest >= 0) {
+      updateSelectedPlayer(nearest, true);
+      const slot = slots[nearest];
+      setStatusMessage(slot.number + ' ' + slot.name + ' · Geri çek ve bırak');
+      sound.playSelection();
     }
 
     // Relative drag-to-aim from anywhere on the screen using the currently selected player
@@ -3229,6 +3231,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     g.dragCurrentY = y;
     const pullDist = Math.hypot(g.dragStartX - x, g.dragStartY - y);
     const inCancel = pullDist < 12;
+    const percent = inCancel ? 0 : Math.min(100, Math.round(100 * pullDist / MAX_PULL_DISTANCE));
+    if (powerMeter.current) powerMeter.current.value = percent;
+    if (powerLabel.current) powerLabel.current.textContent = '%' + percent;
     setDragCancelUi((prev) =>
       prev.active && prev.inCancelZone === inCancel
         ? prev
@@ -3690,10 +3695,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     <div className="ff-match safe-area-match flex flex-col items-center w-full h-full select-none overflow-hidden">
       <header className="ff-score">
         <div className="ff-score-nav">
-          <button className="ff-formation" onClick={() => setShowTacticsModal(true)} aria-label="Diziliş ve taktik">
+          {isFreeKickMode ? <strong className="flex-1 text-sm text-amber-300">Frikik</strong> : <button className="ff-formation" onClick={() => setShowTacticsModal(true)} aria-label="Diziliş ve taktik">
             <span>{isExtraTime ? 'Uzatma' : roundLabel}</span>
             <b>{activeDisplayedFormation.shortLabel}{activePendingFormation ? ' → ' + activePendingFormation.shortLabel : ''}</b>
-          </button>
+          </button>}
           <button onClick={cycleCameraMode} aria-label="Kamera açısını değiştir"><Camera size={17}/>{cameraShortLabel}</button>
           <button onClick={() => handleUpdateSettings({ soundEnabled: !settings.soundEnabled })}
             aria-label={settings.soundEnabled ? 'Sesi kapat' : 'Sesi aç'}>
@@ -3703,7 +3708,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             <Pause size={18} fill="currentColor"/>
           </button>
         </div>
-        <div className="ff-scoreline">
+        {!isFreeKickMode && <div className="ff-scoreline">
           <div data-active={turn === 0}>
             <TeamFlag flag={myTeam.f} className="w-6 h-4 shrink-0 rounded-sm"/>
             <span>{myTeam.n}</span>
@@ -3715,13 +3720,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             <span>{oppTeam.n}</span>
             <TeamFlag flag={oppTeam.f} className="w-6 h-4 shrink-0 rounded-sm"/>
           </div>
-        </div>
-        {!isFreeKickMode && <div className="ff-status">
-          <b>{footballMinute}</b>
+        </div>}
+        <div className="ff-status">
+          <b>{isFreeKickMode ? 'Hedef' : footballMinute}</b>
           <span role="status">{statusMessage}</span>
           <b data-urgent={turnTimeLeft <= 3}>{turnTimeLeft} sn</b>
           <button aria-label="Oyun rehberi" onClick={() => setShowTutorialModal(true)}><HelpCircle size={17}/></button>
-        </div>}
+        </div>
       </header>
 
       {/* Main 3D WebGL Stadium & Pitch Area */}
@@ -3747,74 +3752,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           <button className="p-3 bg-amber-300 text-black font-bold rounded-xl" onClick={onForfeit}>Geri dön</button>
         </div>}
         <div className="absolute top-2 inset-x-2 flex flex-col items-center gap-1 pointer-events-none z-20">
-          {/* "🎯 Frikik & Hedef" 10-Shot Training Mode Top HUD & Curve (Falso) Selector */}
-          {isFreeKickMode && (
-            <div className="max-w-lg w-full bg-zinc-950/92 border border-amber-400/70 px-3 py-2 rounded-2xl shadow-xl pointer-events-auto flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-300 font-black">
-                    🎯 ATIŞ {freeKickShotIdx + 1} / 10
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-black">
-                    PUAN: {freeKickScore}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span
-                    className={`px-2 py-0.5 rounded-md font-black border ${
-                      freeKickStreak >= 2
-                        ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
-                        : 'bg-zinc-900 border-zinc-700 text-zinc-400'
-                    }`}
-                  >
-                    🔥 KOMBO x
-                    {freeKickStreak <= 1
-                      ? '1'
-                      : freeKickStreak === 2
-                      ? '1.5'
-                      : freeKickStreak === 3
-                      ? '2'
-                      : '3'}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-700 text-sky-300 font-bold text-[11px]">
-                    🏆 REKOR: {freeKickHighScore}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pt-0.5 border-t border-zinc-800/80">
-                <span className="text-[10px] font-black uppercase tracking-wider text-zinc-300">
-                  🌀 ŞUT FALSOSU (KAVİS):
-                </span>
-                <div className="grid grid-cols-3 gap-1.5 flex-1 max-w-[240px]">
-                  {(
-                    [
-                      { id: 'left', label: '↩️ Sol Falso' },
-                      { id: 'straight', label: '⬆️ Düz Şut' },
-                      { id: 'right', label: '↪️ Sağ Falso' },
-                    ] as const
-                  ).map((cOpt) => (
-                    <button
-                      key={cOpt.id}
-                      type="button"
-                      onClick={() => {
-                        setFreeKickCurve(cOpt.id);
-                        sound.playSelection();
-                      }}
-                      className={`py-1 px-2 rounded-lg text-[10px] font-black border transition-all cursor-pointer ${
-                        freeKickCurve === cOpt.id
-                          ? 'bg-sky-500 text-zinc-950 border-sky-300 shadow'
-                          : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
-                      }`}
-                    >
-                      {cOpt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Live 3D Physics Penalty Shootout Compact Top HUD Scoreboard + Keeper Dive Controls */}
           {penaltyState && penaltyState.active && (
             <div className="max-w-lg w-full bg-zinc-950/92 border-2 border-amber-400 px-3.5 py-2 rounded-2xl shadow-2xl pointer-events-auto">
@@ -3835,7 +3772,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                       return (
                         <span
                           key={i}
-                          className={`w-3 h-3 rounded-full border ${
+                          aria-label={res === 'goal' ? 'Gol' : res === 'miss' ? 'Kaçtı' : 'Bekliyor'}
+                          className={`ff-penalty w-3 h-3 rounded-full border ${
                             res === 'goal'
                               ? 'bg-emerald-500 border-emerald-300'
                               : res === 'miss'
@@ -3855,7 +3793,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                       return (
                         <span
                           key={i}
-                          className={`w-3 h-3 rounded-full border ${
+                          aria-label={res === 'goal' ? 'Gol' : res === 'miss' ? 'Kaçtı' : 'Bekliyor'}
+                          className={`ff-penalty w-3 h-3 rounded-full border ${
                             res === 'goal'
                               ? 'bg-emerald-500 border-emerald-300'
                               : res === 'miss'
@@ -3930,7 +3869,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
         {/* Bottom-Right Cancel Shot Zone / Indicator while dragging */}
         {dragCancelUi.active && (
-          <div className="absolute bottom-3 right-3 z-30 flex items-center gap-2">
+          <div className="ff-power">
+            <span ref={powerLabel}>%0</span>
+            <meter ref={powerMeter} min="0" max="100" aria-label="Çekiş gücü"/>
             <button
               type="button"
               onPointerDown={(e) => {
@@ -3955,8 +3896,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
               <X className="w-3.5 h-3.5 text-red-400 shrink-0" />
               <span>
                 {dragCancelUi.inCancelZone
-                  ? 'İptal Bölgesi (Bırakırsanız Vurmaz)'
-                  : 'İptal Et (Başlangıca Dön / Dokun)'}
+                  ? 'Vuruş yok'
+                  : 'İptal et'}
               </span>
             </button>
           </div>
@@ -4257,7 +4198,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           onRestart={handleRestartMatch}
           standalone={standalone}
           onQuitToMenu={onForfeit}
-          onChangeFormation={() => {
+          onChangeFormation={isFreeKickMode ? undefined : () => {
             setIsPaused(false);
             setShowTacticsModal(true);
           }}
@@ -4265,7 +4206,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             setIsPaused(false);
             setShowTutorialModal(true);
           }}
-          onOpenSubstitutions={() => {
+          onOpenSubstitutions={isFreeKickMode ? undefined : () => {
             setIsPaused(false);
             setShowSubModal(true);
           }}
@@ -4277,7 +4218,23 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       )}
 
       {/* Bottom Player Selection & Active Abilities Dock */}
-      <div className="ff-dock w-full px-2 py-1.5 z-10 shrink-0">
+      {isFreeKickMode ? (
+        <section className="ff-training" aria-label="Frikik antrenmanı">
+          <div>
+            <b>Atış {Math.min(10, freeKickShotIdx + 1)}/10</b>
+            <span>{freeKickScore} puan</span>
+            <span>Seri ×{freeKickStreak < 2 ? 1 : freeKickStreak === 2 ? '1,5' : freeKickStreak === 3 ? 2 : 3}</span>
+            <span>Rekor {freeKickHighScore}</span>
+          </div>
+          <div>
+            {([['left','Sol Falso'],['straight','Düz Şut'],['right','Sağ Falso']] as const).map(([value,label]) =>
+              <button key={value} aria-pressed={freeKickCurve === value}
+                onClick={() => {setFreeKickCurve(value); sound.playSelection();}}>
+                {value === 'left' ? '↖ ' : value === 'right' ? '↗ ' : '↑ '}{label}
+              </button>)}
+          </div>
+        </section>
+      ) : <div className="ff-dock w-full px-2 py-1.5 z-10 shrink-0">
         <div className="max-w-3xl mx-auto flex flex-col gap-1.5">
           {/* Row 1: Selected Player Attributes + Active Abilities (C.9) + Quick Actions (Fixed h-8 height, no wrap) */}
           <div className="ff-tools flex items-center justify-between gap-1 px-0.5">
@@ -4419,7 +4376,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             })}
           </div>
         </div>
-      </div>
+      </div>}
     </div>
   );
 };
