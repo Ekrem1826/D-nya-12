@@ -26,10 +26,7 @@ const tap = name => button(name).tap();
 const snap = async name => {
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(450);
-  const image = await page.screenshot({animations:'disabled',type:'jpeg',quality:78,path:'mobile/screens/'+name+'.jpg'});
-  if (process.env.REVIEW_THUMBNAILS === '1') {
-    for (const chunk of image.toString('base64').match(/.{1,3000}/g)) console.log('FRAME_'+name+' '+chunk);
-  }
+  await page.screenshot({animations:'disabled',type:'jpeg',quality:78,path:'mobile/screens/'+name+'.jpg'});
 };
 const fits = async selector => {
   const bounds = await page.locator(selector).first().boundingBox();
@@ -81,6 +78,13 @@ try {
   assert.equal(JSON.parse(before).myTeamId,16);
   console.log('Offline boot, responsive menu, settings, native back and tournament creation passed');
   await tap(/İki kişilik/);
+  const localDialog = page.getByRole('dialog');
+  await localDialog.getByRole('searchbox').fill('suudi');
+  await localDialog.getByRole('button', {name:/Suudi Arabistan/}).tap();
+  await localDialog.getByRole('searchbox').fill('hirva');
+  await localDialog.getByRole('button', {name:/Hırvatistan/}).tap();
+  assert.ok(await localDialog.locator('button[aria-pressed]').evaluateAll(cards =>
+    cards.length === 2 && cards.every(c => c.scrollWidth <= c.clientWidth+1)));
   await snap('local');
   await page.getByText(/Kamera Davranışı/).waitFor();
   await back();
@@ -126,6 +130,20 @@ try {
   assert.equal(await save(),before);
   await page.reload();
   await tap('Turnuvaya devam et');
+  await button('Ana menü').waitFor();
+  assert.equal(JSON.parse(await save()).myTeamId,16);
+  await snap('cup');
+  await tap(/MAÇA ÇIK/);
+  await page.locator('.ff-match canvas').waitFor();
+  await tap('Menü ve Duraklat');
+  await snap('pause');
+  const options = page.getByText('Görüntü, ses ve oyun ayarları');
+  await options.tap();
+  await tap('Düşük (Akıcı)');
+  await options.tap();
+  await tap('MAÇA DEVAM ET');
+  await back();
+  await tap('Turnuva Menüsü');
   await button('Ana menü').waitFor();
   assert.equal(JSON.parse(await save()).myTeamId,16);
   assert.deepEqual(errors,[]);

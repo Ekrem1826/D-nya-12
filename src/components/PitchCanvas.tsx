@@ -232,9 +232,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const teamSizeRef = useRef<5 | 6 | 7 | 8>(teamSize);
   teamSizeRef.current = teamSize;
 
-  const activeDurationMinutes = (matchDurationMinutes ??
-    settings.matchDurationMinutes ??
-    3) as MatchDurationMinutesOption;
+  const [activeDurationMinutes, setActiveDurationMinutes] = useState<MatchDurationMinutesOption>(
+    matchDurationMinutes ?? settings.matchDurationMinutes ?? 3
+  );
   const totalMatchSeconds = activeDurationMinutes * 60;
   const totalMatchSecondsRef = useRef<number>(totalMatchSeconds);
   totalMatchSecondsRef.current = totalMatchSeconds;
@@ -445,23 +445,41 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     showSubModal,
     showTacticsModal,
     isPaused,
+    halftime: showHalftimeModal,
+    summaryOpen: Boolean(summaryData) || freeKickSummaryOpen || graphicsFailed,
   });
   modalStackStateRef.current = {
     showTutorialModal,
     showSubModal,
     showTacticsModal,
     isPaused,
+    halftime: showHalftimeModal,
+    summaryOpen: Boolean(summaryData) || freeKickSummaryOpen || graphicsFailed,
   };
 
   useEffect(() => {
     try {
-      window.history.pushState({ fiskeMatchGuard: true }, '');
+      if (!window.history.state?.fiskeAppGuard && !window.history.state?.fiskeMatchGuard) {
+        window.history.pushState({ fiskeMatchGuard: true }, '');
+      }
     } catch {
       // Ignore history API errors in sandboxed iframes
     }
 
-    const handlePopState = () => {
+    const handlePopState = (e: Event) => {
       const st = modalStackStateRef.current;
+      try {
+        if (e.type === 'popstate') window.history.pushState({ fiskeMatchGuard: true }, '');
+      } catch {
+        // Ignore history API errors
+      }
+
+      if (st.summaryOpen || (st.halftime && !st.showSubModal && !st.showTacticsModal)) return;
+      if (gameRef.current.isDragging) {
+        gameRef.current.isDragging = false;
+        setDragCancelUi({ active: false, inCancelZone: false });
+        return;
+      }
       if (st.showTutorialModal) {
         setShowTutorialModal(false);
       } else if (st.showSubModal) {
@@ -474,16 +492,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         setIsPaused(true);
       }
 
-      try {
-        window.history.pushState({ fiskeMatchGuard: true }, '');
-      } catch {
-        // Ignore history API errors
-      }
     };
 
     const back = (e: Event) => {
       e.preventDefault();
-      handlePopState();
+      handlePopState(e);
     };
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') back(e); };
     window.addEventListener('fiske-back', back);
@@ -3588,7 +3601,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const handleRestartMatch = () => {
     const g = gameRef.current;
-    const totSecs = totalMatchSecondsRef.current;
+    const totSecs = settings.matchDurationMinutes * 60;
+    setActiveDurationMinutes(settings.matchDurationMinutes);
+    totalMatchSecondsRef.current = totSecs;
     g.score = [0, 0];
     g.matchTimer = totSecs;
     g.halftimeTriggered = false;
@@ -4023,7 +4038,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           summaryData={summaryData}
           myTeam={myTeam}
           oppTeam={oppTeam}
-          isTwoPlayer={isTwoPlayer}
+          standalone={standalone}
           onRematch={handleRestartMatch}
           onFinish={onMatchEnd}
         />

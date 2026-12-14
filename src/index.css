@@ -121,3 +121,6 @@ canvas {
 .ff-penalty {display:grid;place-items:center;font-size:10px;font-weight:900;line-height:1;color:#fff}
 .ff-penalty[aria-label="Gol"]::before {content:'✓'}
 .ff-penalty[aria-label="Kaçtı"]::before {content:'×'}
+
+.ff-pause-options button {min-height:40px}
+.ff-pause-options[open] summary {color:#ffdc81}

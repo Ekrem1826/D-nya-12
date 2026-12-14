@@ -1,14 +1,12 @@
 import React, { useState } from 'react';
 import { ArrowLeft, Search, Shuffle, X } from 'lucide-react';
-import { TEAMS_DATA, Team } from '../game/constants';
+import type { Team } from '../game/constants';
+import { findTeams } from '../game/teamSearch';
 import { TeamFlag } from './TeamFlag';
-
-const normalize = (s: string) => s.toLocaleLowerCase('tr-TR').normalize('NFD')
-  .replace(/[\u0300-\u036f]/g,'').replace(/ı/g, 'i').trim();
 
 export function TeamPicker({ onBack, onSelect }: { onBack: () => void; onSelect: (team: Team) => void }) {
   const [query, setQuery] = useState('');
-  const teams = TEAMS_DATA.filter(t => normalize(t.n).includes(normalize(query)));
+  const teams = findTeams(query);
   return <main className="ff-picker scrollable-view safe-area-container">
     <div className="max-w-3xl mx-auto px-1 pb-5">
       <header className="sticky top-0 z-10 bg-[#0a192b] rounded-2xl mb-3 p-3">

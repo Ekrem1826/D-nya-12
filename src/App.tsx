@@ -17,6 +17,7 @@ import { TeamFlag } from './components/TeamFlag';
 import {
   loadSettings,
   saveSettings,
+  subscribeSettings,
   CameraViewMode,
   TeamSizeOption,
   MatchDurationMinutesOption,
@@ -362,6 +363,15 @@ export function App() {
     [tournamentTeamCount]
   );
 
+  // Match settings apply to the next kickoff. The running timer is owned by PitchCanvas.
+  useEffect(() => {
+    if (view !== 'match') return;
+    return subscribeSettings(next => {
+      setDifficulty(next.difficulty);
+      setMatchDurationMinutes(next.matchDurationMinutes);
+    });
+  }, [view]);
+
   const handleDifficultyChange = (newDiff: number) => {
     setDifficulty(newDiff);
     saveSettings({ difficulty: newDiff });
@@ -411,12 +421,14 @@ export function App() {
   useEffect(() => {
     if (view === 'match') return; // Match view manages its own popstate modal stack & pause menu
     try {
-      window.history.pushState({ fiskeAppGuard: true }, '');
+      if (!window.history.state?.fiskeAppGuard && !window.history.state?.fiskeMatchGuard) {
+        window.history.pushState({ fiskeAppGuard: true }, '');
+      }
     } catch {
       // Ignore history API errors
     }
 
-    const handleAppPopState = () => {
+    const handleAppPopState = (event: Event) => {
       const st = appNavStateRef.current;
       if (st.view === 'match') return;
       if (st.homePanel) {
@@ -433,7 +445,7 @@ export function App() {
         setView('title');
       }
       try {
-        window.history.pushState({ fiskeAppGuard: true }, '');
+        if (event.type === 'popstate') window.history.pushState({ fiskeAppGuard: true }, '');
       } catch {
         // Ignore
       }
@@ -443,7 +455,7 @@ export function App() {
       const st = appNavStateRef.current;
       if (st.view === 'title' && !st.homePanel && !st.showCareerModal && !st.showQuickMatchModal) return;
       e.preventDefault();
-      handleAppPopState();
+      handleAppPopState(e);
     };
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') handleBack(e); };
     window.addEventListener('fiske-back', handleBack);
@@ -2490,7 +2502,7 @@ export function App() {
             </div>
 
             {/* Right Column: Next Match Card & Action Buttons */}
-            <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 flex flex-col justify-between space-y-4">
+            <div className="order-first lg:order-last bg-[#102138] border border-[#2b4059] rounded-2xl p-4 flex flex-col justify-between space-y-4">
               <div>
                 <div className="text-xs font-black uppercase tracking-widest text-emerald-400 mb-2">
                   SIRADAKİ KARŞILAŞMA ({getCurrentRoundDisplayName()})

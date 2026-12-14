@@ -34,7 +34,7 @@ jobs:
       - name: Exercise offline game with Chromium
         run: |
           npm install --no-save --no-fund --no-audit playwright-core@1.56.1
-          REVIEW_THUMBNAILS=1 node scripts/mobile-smoke.mjs
+          node scripts/mobile-smoke.mjs
       - uses: actions/upload-artifact@v6
         if: always()
         with:

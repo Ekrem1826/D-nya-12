@@ -87,17 +87,17 @@ export const PauseModal: React.FC<PauseModalProps> = ({
       aria-modal="true"
       aria-label="Oyun Duraklatıldı"
     >
-      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto touch-pan-y scrollable-view bg-zinc-900 border-2 border-zinc-700 rounded-2xl shadow-2xl text-white">
+      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto touch-pan-y scrollable-view bg-slate-900 border-2 border-slate-700 rounded-2xl shadow-2xl text-white">
         {/* Header */}
-        <div className="bg-zinc-950/80 px-5 py-3.5 border-b border-zinc-800 flex items-center justify-between">
+        <div className="bg-slate-950/80 px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
           <div>
             <div className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
               Oyun Duraklatıldı
             </div>
-            <h2 className="text-lg font-black tracking-tight text-white">MAÇ MENÜSÜ & AYARLAR</h2>
+            <h2 className="text-lg font-black tracking-tight text-white">Maç menüsü</h2>
           </div>
-          <div className="bg-zinc-900 border border-zinc-800 px-3 py-1.5 rounded-lg text-right">
-            <div className="text-[10px] text-zinc-400 font-bold">
+          <div className="bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-lg text-right">
+            <div className="text-[10px] text-slate-400 font-bold">
               {teamName} vs {oppName}
             </div>
             <div className="text-base font-black text-amber-400 font-mono leading-tight">
@@ -106,23 +106,26 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
         </div>
 
-        {/* Settings Controls */}
-        <div className="p-4 space-y-2.5">
+        <details className="ff-pause-options mx-4 my-3">
+          <summary className="cursor-pointer rounded-xl bg-slate-800 p-3 font-bold text-sm text-sky-100">
+            Görüntü, ses ve oyun ayarları
+          </summary>
+          <div className="py-3 space-y-2.5">
           {/* Graphics Quality Selector */}
-          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-2.5">
+          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
                 <Monitor className="w-4 h-4 text-emerald-400" />
-                <span className="text-xs font-bold text-zinc-200">
-                  Grafik Kalitesi (Performans / FPS)
+                <span className="text-xs font-bold text-slate-200">
+                  Grafik kalitesi
                 </span>
               </div>
-              <button
+              {document.fullscreenEnabled && <button
                 onClick={toggleFullscreen}
                 className={`px-2 py-0.5 rounded-md text-[10px] font-black flex items-center gap-1 border transition-all cursor-pointer ${
                   isFullscreen
                     ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                    : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:text-white'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
                 }`}
               >
                 {isFullscreen ? (
@@ -136,7 +139,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                     Tam Ekran
                   </>
                 )}
-              </button>
+              </button>}
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               {(
@@ -152,7 +155,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                   className={`py-2 px-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer border ${
                     (settings.graphicsQuality || 'medium') === gq.id
                       ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-sm'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {gq.label}
@@ -162,11 +165,11 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Match Duration Selector */}
-          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-2.5">
+          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
             <div className="flex items-center gap-2 mb-2">
               <Clock className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-bold text-zinc-200">
-                Maç Süresi (Yeni Maç / Yeniden Başlatmada Geçerli)
+              <span className="text-xs font-bold text-slate-200">
+                Maç süresi · Sonraki maçta veya yeniden başlatınca
               </span>
             </div>
             <div className="grid grid-cols-4 gap-1.5">
@@ -177,7 +180,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                   className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
                     (settings.matchDurationMinutes || 3) === mins
                       ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {mins} dk
@@ -187,11 +190,11 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Camera Mode Selector */}
-          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-2.5">
+          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
             <div className="flex items-center gap-2 mb-2">
               <Camera className="w-4 h-4 text-sky-400" />
-              <span className="text-xs font-bold text-zinc-200">
-                Kamera Modu (6 Açı & Pinch-Zoom Destekli)
+              <span className="text-xs font-bold text-slate-200">
+                Kamera açısı
               </span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
@@ -211,7 +214,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                   className={`py-2 px-1.5 rounded-lg text-[10px] font-black transition-all cursor-pointer border ${
                     settings.cameraMode === cam.id
                       ? 'bg-sky-500/20 border-sky-400 text-sky-300 shadow-sm'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {cam.label}
@@ -221,10 +224,10 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Difficulty Selector */}
-          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-2.5">
+          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
             <div className="flex items-center gap-2 mb-2">
               <Gauge className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-bold text-zinc-200">Yapay Zekâ Zorluk Seviyesi</span>
+              <span className="text-xs font-bold text-slate-200">Bot zorluğu</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               {[0, 1, 2].map((diffIdx) => (
@@ -234,7 +237,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                   className={`py-2 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
                     settings.difficulty === diffIdx
                       ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {DIFFICULTY_NAMES[diffIdx]}
@@ -244,10 +247,10 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Stadium Time Selector */}
-          <div className="bg-zinc-950/60 border border-zinc-800/80 rounded-xl p-2.5">
+          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
             <div className="flex items-center gap-2 mb-2">
               <Sun className="w-4 h-4 text-emerald-400" />
-              <span className="text-xs font-bold text-zinc-200">Stadyum Atmosferi</span>
+              <span className="text-xs font-bold text-slate-200">Stadyum Atmosferi</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               {(
@@ -263,7 +266,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                   className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
                     settings.stadiumTime === tm.id
                       ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-sm'
-                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {tm.label}
@@ -279,7 +282,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               className={`p-2.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-all ${
                 settings.soundEnabled
                   ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300'
-                  : 'bg-zinc-950/60 border-zinc-800 text-zinc-500'
+                  : 'bg-slate-950/60 border-slate-800 text-slate-500'
               }`}
             >
               {settings.soundEnabled ? (
@@ -298,7 +301,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               className={`p-2.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-all ${
                 settings.musicEnabled
                   ? 'bg-sky-500/15 border-sky-500/50 text-sky-300'
-                  : 'bg-zinc-950/60 border-zinc-800 text-zinc-500'
+                  : 'bg-slate-950/60 border-slate-800 text-slate-500'
               }`}
             >
               <Sparkles className="w-4 h-4" />
@@ -313,7 +316,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               className={`p-2.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-all ${
                 settings.vibrationEnabled
                   ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                  : 'bg-zinc-950/60 border-zinc-800 text-zinc-500'
+                  : 'bg-slate-950/60 border-slate-800 text-slate-500'
               }`}
             >
               <Smartphone className="w-4 h-4" />
@@ -325,11 +328,13 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
         </div>
 
+        </details>
+
         {/* Action Buttons */}
         <div className="px-4 pb-4 space-y-2">
           <button
             onClick={onResume}
-            className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-zinc-950 font-black rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
+            className="w-full py-3 bg-amber-300 hover:bg-amber-200 active:scale-[0.99] text-slate-950 font-black rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer"
           >
             <Play className="w-4 h-4 fill-current" />
             MAÇA DEVAM ET
@@ -339,7 +344,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             {onOpenSubstitutions && (
               <button
                 onClick={onOpenSubstitutions}
-                className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-emerald-300 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-zinc-700 transition-all cursor-pointer"
+                className="py-2.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition-all cursor-pointer"
               >
                 <Users className="w-4 h-4" />
                 Oyuncu Değiştir ({subsRemaining})
@@ -348,7 +353,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             {onChangeFormation && (
               <button
                 onClick={onChangeFormation}
-                className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-amber-300 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-zinc-700 transition-all cursor-pointer"
+                className="py-2.5 bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition-all cursor-pointer"
               >
                 <Settings2 className="w-4 h-4" />
                 Diziliş & Taktik
@@ -359,17 +364,17 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           {onOpenTutorial && (
             <button
               onClick={onOpenTutorial}
-              className="w-full py-2.5 bg-zinc-800/80 hover:bg-zinc-700 text-sky-300 font-bold rounded-xl text-xs flex items-center justify-center gap-2 border border-zinc-700 transition-all cursor-pointer"
+              className="w-full py-2.5 bg-slate-800/80 hover:bg-slate-700 text-sky-300 font-bold rounded-xl text-xs flex items-center justify-center gap-2 border border-slate-700 transition-all cursor-pointer"
             >
               <HelpCircle className="w-4 h-4" />
-              Halka Renkleri & Oyun Rehberi
+              Nasıl oynanır?
             </button>
           )}
 
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
               onClick={onRestart}
-              className="py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-zinc-700 transition-all cursor-pointer"
+              className="py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition-all cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Yeniden Başlat

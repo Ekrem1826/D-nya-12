@@ -44,7 +44,7 @@ interface MatchSummaryModalProps {
   summaryData: MatchSummaryPayload | null;
   myTeam: Team;
   oppTeam: Team;
-  isTwoPlayer: boolean;
+  standalone: boolean;
   onRematch?: () => void;
   onFinish: (
     myScore: number,
@@ -58,7 +58,7 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
   summaryData,
   myTeam,
   oppTeam,
-  isTwoPlayer,
+  standalone,
   onRematch,
   onFinish,
 }) => {
@@ -178,8 +178,8 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
         </div>
 
         {/* Action Buttons: In 2P mode, show both RÖVANŞ OYNA and ANA MENÜYE DÖN */}
-        <div className={isTwoPlayer && onRematch ? 'grid grid-cols-2 gap-2.5' : 'block'}>
-          {isTwoPlayer && onRematch && (
+        <div className={standalone && onRematch ? 'grid grid-cols-2 gap-2.5' : 'block'}>
+          {standalone && onRematch && (
             <button
               type="button"
               onClick={onRematch}
@@ -202,7 +202,7 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
             className="w-full py-3.5 bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black rounded-xl text-sm shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2"
           >
             <Flame className="w-4 h-4 fill-current" />
-            {isTwoPlayer ? STRINGS.matchHud.returnToMenuBtn : STRINGS.matchHud.advanceTournamentBtn}
+            {standalone ? STRINGS.matchHud.returnToMenuBtn : STRINGS.matchHud.advanceTournamentBtn}
           </button>
         </div>
       </div>
