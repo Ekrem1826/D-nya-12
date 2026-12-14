@@ -4,6 +4,8 @@
  */
 
 import * as THREE from 'three';
+import { paintGrass, playerMarker, contactShade, floodGlow, roofTexture } from './stadiumArt';
+import { fitPitch } from '../game/framing';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   BALL_RADIUS,
@@ -167,10 +169,6 @@ function createPitchTextures(): {
   const w = canvas.width;
   const h = canvas.height;
 
-  // Base turf fill
-  ctx.fillStyle = '#1e5622';
-  ctx.fillRect(0, 0, w, h);
-
   // Pitch inner rectangle in texture UV coordinates
   // Total ground plane is TURF_W x TURF_H; Pitch is PITCH_W x PITCH_H centered
   const padX = ((TURF_W - PITCH_W) / 2 / TURF_W) * w;
@@ -178,32 +176,8 @@ function createPitchTextures(): {
   const pw = (PITCH_W / TURF_W) * w;
   const ph = (PITCH_H / TURF_H) * h;
 
-  // 16 Horizontal mower stripes inside pitch
-  const stripes = 16;
-  const stripeH = ph / stripes;
-  for (let i = 0; i < stripes; i++) {
-    ctx.fillStyle = i % 2 === 0 ? '#266d2b' : '#1f5c24';
-    ctx.fillRect(padX, padY + i * stripeH, pw, stripeH + 1);
-  }
+  paintGrass(ctx, padX, padY, pw, ph);
 
-  // Subtle vertical cross-cut stripes
-  const vStripes = 10;
-  const stripeW = pw / vStripes;
-  for (let i = 0; i < vStripes; i++) {
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.022)' : 'rgba(0,0,0,0.022)';
-    ctx.fillRect(padX + i * stripeW, padY, stripeW, ph);
-  }
-
-  // Organic grass blade grain
-  for (let i = 0; i < 18000; i++) {
-    const gx = Math.random() * w;
-    const gy = Math.random() * h;
-    ctx.fillStyle =
-      Math.random() > 0.5 ? 'rgba(180, 245, 140, 0.055)' : 'rgba(10, 35, 12, 0.065)';
-    ctx.fillRect(gx, gy, 2, 3);
-  }
-
-  // Helper to convert pitch coordinate (50..450, 70..750) to canvas pixel
   const tx = (px: number) => padX + ((px - PITCH_LEFT) / PITCH_W) * pw;
   const ty = (py: number) => padY + ((py - PITCH_TOP) / PITCH_H) * ph;
   const scaleX = pw / PITCH_W;
@@ -246,10 +220,10 @@ function createPitchTextures(): {
   ctx.strokeRect(boxLeftPx, botBoxTopPx, boxWidthPx, topBoxHeightPx);
 
   // 6-yard Goal Areas (110 x 26)
-  const goalAreaW = 116 * scaleX;
+  const goalAreaW = (GOAL_W + 28) * scaleX;
   const goalAreaH = 26 * scaleY;
-  ctx.strokeRect(tx(CENTER_X - 58), padY, goalAreaW, goalAreaH);
-  ctx.strokeRect(tx(CENTER_X - 58), padY + ph - goalAreaH, goalAreaW, goalAreaH);
+  ctx.strokeRect(tx(CENTER_X) - goalAreaW / 2, padY, goalAreaW, goalAreaH);
+  ctx.strokeRect(tx(CENTER_X) - goalAreaW / 2, padY + ph - goalAreaH, goalAreaW, goalAreaH);
 
   // Penalty spots & D-arcs
   const topPenY = ty(PITCH_TOP + 52);
@@ -259,14 +233,15 @@ function createPitchTextures(): {
   ctx.arc(tx(CENTER_X), botPenY, 4.5, 0, Math.PI * 2);
   ctx.fill();
 
+  const arcAngle = Math.asin(Math.min(1, (topBoxHeightPx - 52 * scaleY) / (42 * scaleX)));
   // Top D-arc
   ctx.beginPath();
-  ctx.arc(tx(CENTER_X), topPenY, 42 * scaleX, 0.22 * Math.PI, 0.78 * Math.PI);
+  ctx.arc(tx(CENTER_X), topPenY, 42 * scaleX, arcAngle, Math.PI - arcAngle);
   ctx.stroke();
 
   // Bottom D-arc
   ctx.beginPath();
-  ctx.arc(tx(CENTER_X), botPenY, 42 * scaleX, 1.22 * Math.PI, 1.78 * Math.PI);
+  ctx.arc(tx(CENTER_X), botPenY, 42 * scaleX, Math.PI + arcAngle, Math.PI * 2 - arcAngle);
   ctx.stroke();
 
   // Corner arcs
@@ -600,8 +575,8 @@ function createLedBoardTexture(teamAName: string, teamBName: string): THREE.Canv
   const grad = ctx.createLinearGradient(0, 0, 1024, 0);
   grad.addColorStop(0, '#0f172a');
   grad.addColorStop(0.25, '#1e3a8a');
-  grad.addColorStop(0.5, '#065f46');
-  grad.addColorStop(0.75, '#7c2d12');
+  grad.addColorStop(0.5, '#007499');
+  grad.addColorStop(0.75, '#143475');
   grad.addColorStop(1, '#0f172a');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 1024, 64);
@@ -613,8 +588,8 @@ function createLedBoardTexture(teamAName: string, teamBName: string): THREE.Canv
   ctx.font = '900 26px Inter, system-ui, sans-serif';
   ctx.fillStyle = '#f8fafc';
   ctx.textBaseline = 'middle';
-  const bannerText = `⚽ FİSKE FUTBOL 3D ARENA   ★   ${teamAName.toUpperCase()} vs ${teamBName.toUpperCase()}   ★   DÜNYA KUPASI   ★   `;
-  ctx.fillText(bannerText, 24, 34);
+  const bannerText = `⚽ FİSKE FUTBOL 3D ARENA   ★   ${teamAName.toLocaleUpperCase('tr-TR')} vs ${teamBName.toLocaleUpperCase('tr-TR')}   ★   DÜNYA KUPASI   ★   `;
+  ctx.fillText(bannerText, 24, 34, 976);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -707,6 +682,11 @@ export class Pitch3DSceneController {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private pmremGenerator: THREE.PMREMGenerator;
+  private environmentTarget: THREE.WebGLRenderTarget | null = null;
+  private selectedMarker = playerMarker(false);
+  private receiverMarker = playerMarker(true);
+  private towerGlow = floodGlow();
+  private initialFrame = true;
   private isSoftwareGl = false;
   private disposed = false;
   private isContextLost = false;
@@ -847,7 +827,8 @@ export class Pitch3DSceneController {
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private rayHitVec = new THREE.Vector3();
 
-  constructor(container: HTMLElement, teamA: Team, teamB: Team, stadiumTime: StadiumTimeOfDay) {
+  constructor(container: HTMLElement, teamA: Team, teamB: Team, stadiumTime: StadiumTimeOfDay,
+    quality: GraphicsQuality = 'medium', teamSize = PLAYERS_PER_TEAM) {
     this.container = container;
 
     const width = Math.max(320, Math.round(container.clientWidth || window.innerWidth));
@@ -856,9 +837,9 @@ export class Pitch3DSceneController {
     this.lastHeight = height;
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: quality !== 'low',
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
 
     // Detect Software WebGL (SwiftShader / llvmpipe) per Three.js skill guidelines
@@ -868,12 +849,12 @@ export class Pitch3DSceneController {
     this.isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererInfo);
 
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(1);
     this.renderer.setSize(width, height, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     // Ensure canvas fills container cleanly
     this.renderer.domElement.style.width = '100%';
@@ -895,10 +876,14 @@ export class Pitch3DSceneController {
 
     // PMREM Environment for realistic metallic goalposts & leather highlights
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = this.pmremGenerator.fromScene(
-      new RoomEnvironment(),
-      0.04
-    ).texture;
+    if (!this.isSoftwareGl && quality !== 'low') {
+      const room = new RoomEnvironment();
+      this.environmentTarget = this.pmremGenerator.fromScene(room, 0.04);
+      room.dispose();
+      this.scene.environment = this.environmentTarget.texture;
+      this.scene.environmentIntensity = 0.62;
+    }
+    this.scene.add(this.selectedMarker, this.receiverMarker);
 
     this.camera = new THREE.PerspectiveCamera(45, width / height, 10, 2600);
     this.camera.position.copy(this.camPos);
@@ -927,7 +912,7 @@ export class Pitch3DSceneController {
     // Build 3D Stadium, Pitch, Goals, Nets, Players, Ball, Aiming Helpers, and Particles
     this.buildPitchAndStadium(teamA, teamB);
     this.buildGoalsAndDeformableNets();
-    this.buildPlayers(teamA, teamB);
+    this.buildPlayers(teamA, teamB, teamSize);
     const { ballMesh, ballShadow, trailMesh, trailPositions } = this.buildSoccerBall();
     this.ballMesh = ballMesh;
     this.ballShadow = ballShadow;
@@ -968,7 +953,7 @@ export class Pitch3DSceneController {
 
     this.buildFreeKickTargetRing();
     this.applyStadiumAtmosphere(stadiumTime);
-    this.applyGraphicsQuality('medium');
+    this.applyGraphicsQuality(quality);
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
@@ -991,6 +976,7 @@ export class Pitch3DSceneController {
     }
     this.lastWidth = w;
     this.lastHeight = h;
+    this.initialFrame = true;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
@@ -1132,7 +1118,7 @@ export class Pitch3DSceneController {
 
   private buildPitchAndStadium(teamA: Team, teamB: Team): void {
     const { map, bumpMap } = createPitchTextures();
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    const maxAniso = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
     map.anisotropy = maxAniso;
     bumpMap.anisotropy = maxAniso;
 
@@ -1211,7 +1197,8 @@ export class Pitch3DSceneController {
       metalness: 0.15,
     });
     const roofMat = new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
+      color: 0xffffff,
+      map: roofTexture(),
       roughness: 0.6,
       metalness: 0.35,
     });
@@ -1264,14 +1251,14 @@ export class Pitch3DSceneController {
 
       // Stadium Roof Overhang on West, East, and North stands (leave South open so camera never clips!)
       if (!(!isAlongZ && dirSign > 0)) {
-        const roofGeo = isAlongZ
-          ? new THREE.BoxGeometry(75, 4, length + 20)
-          : new THREE.BoxGeometry(length + 20, 4, 75);
+        // Keep the lower terraces and supporters visible from above.
+        const roofGeo = new THREE.BoxGeometry(length + 16, 3, 34);
         const roof = new THREE.Mesh(roofGeo, roofMat);
         if (isAlongZ) {
-          roof.position.set(cx + dirSign * 22, 68, cz);
+          roof.rotation.y = Math.PI / 2;
+          roof.position.set(cx + dirSign * 54, 75, cz);
         } else {
-          roof.position.set(cx, 68, cz + dirSign * 22);
+          roof.position.set(cx, 75, cz + dirSign * 54);
         }
         group.add(roof);
       }
@@ -1291,6 +1278,23 @@ export class Pitch3DSceneController {
     buildStand(0, northStandZ, endStandLen, false, -1, bannerMatB);
     buildStand(0, southStandZ, endStandLen, false, 1, bannerMatA);
 
+    // One instanced draw for the entire luminous rail around the terraces.
+    const rim = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1),
+      new THREE.MeshBasicMaterial({ color: 0x8adcff, toneMapped: false }), 8);
+    const rail = new THREE.Object3D();
+    let railIdx = 0;
+    for (const side of [-1, 1]) for (const level of [0,1]) {
+      rail.position.set(side*(sideStandX - 13 + level*24), 16 + level*18, 0);
+      rail.scale.set(2, 2.2, sideStandLen);
+      rail.updateMatrix();
+      rim.setMatrixAt(railIdx++, rail.matrix);
+      rail.position.set(0, 16 + level*18, (side < 0 ? northStandZ : southStandZ) + side*(level*24 - 13));
+      rail.scale.set(endStandLen, 2.2, 2);
+      rail.updateMatrix();
+      rim.setMatrixAt(railIdx++, rail.matrix);
+    }
+    this.scene.add(rim);
+
     // 5. Animated 3D Spectators (InstancedMesh across stands)
     const seatPositions: { x: number; y: number; z: number; team: number }[] = [];
     const halfPitchH = PITCH_H * 0.5;
@@ -1300,7 +1304,7 @@ export class Pitch3DSceneController {
       for (let tier = 0; tier < 3; tier++) {
         const sx = side * (sideStandX - 1 + tier * 24);
         const sy = 19 + tier * 18;
-        for (let sz = -halfPitchH; sz <= halfPitchH; sz += 24) {
+        for (let sz = -halfPitchH; sz <= halfPitchH; sz += 12) {
           seatPositions.push({
             x: sx + (Math.random() - 0.5) * 6,
             y: sy,
@@ -1314,7 +1318,7 @@ export class Pitch3DSceneController {
     for (let tier = 0; tier < 3; tier++) {
       const sz = northStandZ + 1 - tier * 24;
       const sy = 19 + tier * 18;
-      for (let sx = -(halfPitchW + 30); sx <= halfPitchW + 30; sx += 22) {
+      for (let sx = -(halfPitchW + 30); sx <= halfPitchW + 30; sx += 12) {
         seatPositions.push({
           x: sx + (Math.random() - 0.5) * 6,
           y: sy,
@@ -1324,8 +1328,18 @@ export class Pitch3DSceneController {
       }
     }
 
+    // Visitors in the south end, plus interleaved seating so low quality retains all sides.
+    for (let tier=0; tier<3; tier++) {
+      for (let sx=-halfPitchW-30; sx<=halfPitchW+30; sx+=12) {
+        seatPositions.push({x:sx, y:19+tier*18, z:southStandZ+tier*24, team:0});
+      }
+    }
+    seatPositions.sort((a,b) => (Math.floor((a.x+a.z)/12)&1) - (Math.floor((b.x+b.z)/12)&1));
     this.crowdCount = seatPositions.length;
-    const fanGeo = new THREE.BoxGeometry(6.5, 11, 6.5);
+    const fanGeo = new THREE.LatheGeometry([
+      new THREE.Vector2(0,0), new THREE.Vector2(3.7,0), new THREE.Vector2(4.4,7),
+      new THREE.Vector2(2.4,9), new THREE.Vector2(2.5,12), new THREE.Vector2(0,13),
+    ], 6);
     const fanMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     this.crowdMesh = new THREE.InstancedMesh(fanGeo, fanMat, this.crowdCount);
     this.crowdBaseMatrices = [];
@@ -1396,7 +1410,11 @@ export class Pitch3DSceneController {
       this.floodlightPanels.push(panelMat);
       const head = new THREE.Mesh(headGeo, panelMat);
       head.position.set(cx, 168, cz);
-      head.lookAt(0, 0, 0);
+      head.lookAt(-cx, 0, -cz);
+      const halo = new THREE.Sprite(this.towerGlow);
+      halo.position.set(cx, 182, cz);
+      halo.scale.set(145, 120, 1);
+      towerGroup.add(halo);
       towerGroup.add(head);
 
       this.scene.add(towerGroup);
@@ -1768,7 +1786,9 @@ export class Pitch3DSceneController {
     const shadowMat = new THREE.MeshBasicMaterial({
       color: 0x000000,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.64,
+      map: contactShade(),
+      depthWrite: false,
     });
 
     this.sharedPlayerMaterials.push(
@@ -1876,7 +1896,7 @@ export class Pitch3DSceneController {
       root.add(glowRing);
 
       // 2. Contact Shadow Disc
-      const shadowGeo = new THREE.CircleGeometry(role.radius * 0.9, 20);
+      const shadowGeo = new THREE.PlaneGeometry(role.radius * 3.25, role.radius * 3.1);
       shadowGeo.rotateX(-Math.PI / 2);
       const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
       shadowMesh.position.y = 0.25;
@@ -2149,12 +2169,14 @@ export class Pitch3DSceneController {
     ballMesh.position.set(0, BALL_RADIUS * 1.02, 0);
     this.scene.add(ballMesh);
 
-    const shadowGeo = new THREE.CircleGeometry(BALL_RADIUS * 1.35, 24);
+    const shadowGeo = new THREE.PlaneGeometry(BALL_RADIUS * 3.6, BALL_RADIUS * 3.6);
     shadowGeo.rotateX(-Math.PI / 2);
     const shadowMat = new THREE.MeshBasicMaterial({
       color: 0x000000,
       transparent: true,
       opacity: 0.58,
+      map: contactShade(),
+      depthWrite: false,
     });
     const ballShadow = new THREE.Mesh(shadowGeo, shadowMat);
     ballShadow.position.set(0, 0.32, 0);
@@ -2182,6 +2204,7 @@ export class Pitch3DSceneController {
       depthWrite: false,
     });
     const trailMesh = new THREE.Mesh(trailGeo, trailMat);
+    trailMesh.frustumCulled = false;
     this.scene.add(trailMesh);
 
     return { ballMesh, ballShadow, trailMesh, trailPositions };
@@ -2393,11 +2416,13 @@ export class Pitch3DSceneController {
   private applyStadiumAtmosphere(stadiumTime: StadiumTimeOfDay): void {
     if (this.currentStadiumTime === stadiumTime) return;
     this.currentStadiumTime = stadiumTime;
+    this.towerGlow.opacity = stadiumTime === 'day' ? .06 : stadiumTime === 'dusk' ? .55 : .86;
+    this.renderer.toneMappingExposure = stadiumTime === 'day' ? 1 : stadiumTime === 'dusk' ? 1.08 : 1.17;
 
     if (stadiumTime === 'day') {
       const sky = new THREE.Color(0x38bdf8);
       this.scene.background = sky;
-      this.scene.fog = new THREE.FogExp2(0x38bdf8, 0.00028);
+      this.scene.fog = new THREE.FogExp2(0x9dd8ff, 0.00016);
       this.sunLight.color.setHex(0xfffbeb);
       this.sunLight.intensity = 2.85;
       this.sunLight.position.set(220, 520, 180);
@@ -2408,7 +2433,7 @@ export class Pitch3DSceneController {
     } else if (stadiumTime === 'dusk') {
       const sky = new THREE.Color(0x1e1b4b);
       this.scene.background = sky;
-      this.scene.fog = new THREE.FogExp2(0x1e1b4b, 0.00038);
+      this.scene.fog = new THREE.FogExp2(0x432a48, 0.00024);
       this.sunLight.color.setHex(0xfb923c);
       this.sunLight.intensity = 2.6;
       this.sunLight.position.set(-280, 340, 140);
@@ -2420,11 +2445,11 @@ export class Pitch3DSceneController {
       // night
       const sky = new THREE.Color(0x060a12);
       this.scene.background = sky;
-      this.scene.fog = new THREE.FogExp2(0x060a12, 0.00042);
+      this.scene.fog = new THREE.FogExp2(0x081831, 0.00026);
       this.sunLight.color.setHex(0xf8fafc);
       this.sunLight.intensity = 2.65;
       this.sunLight.position.set(160, 460, 200);
-      this.hemiLight.color.setHex(0x60a5fa);
+      this.hemiLight.color.setHex(0x9dcaff);
       this.hemiLight.groundColor.setHex(0x0f291e);
       this.hemiLight.intensity = 0.82;
       for (const p of this.floodlightPanels) p.emissiveIntensity = 2.5;
@@ -2699,7 +2724,7 @@ export class Pitch3DSceneController {
 
       this.ballShadow.position.set(ballWx + ballWy * 0.14, 0.32, ballWz + ballWy * 0.14);
       const shadowScale = Math.max(0.48, 1 - ballWy / 110);
-      this.ballShadow.scale.set(shadowScale, shadowScale, 1);
+      this.ballShadow.scale.set(shadowScale, 1, shadowScale);
       (this.ballShadow.material as THREE.MeshBasicMaterial).opacity = 0.58 * shadowScale;
 
       // Update ball trail ribbon on all passes and shots (visible from ballSpeed > 65)
@@ -2738,6 +2763,7 @@ export class Pitch3DSceneController {
     }
 
     // 2. Update 3D Articulated Footballers & Procedural Animations
+    this.selectedMarker.visible = this.receiverMarker.visible = false;
     const totalPlayers = Math.min(this.playerRigs.length, disks.length - 1);
     for (let i = 0; i < totalPlayers; i++) {
       const d = disks[i];
@@ -2920,14 +2946,21 @@ export class Pitch3DSceneController {
       const isGoalScorerHighlight =
         phase === 'goal_pause' && scorerDiskIdx !== null && scorerDiskIdx === i;
 
-      if (isPassTarget || isPassReceiverLocked) {
+      const receiving = isPassTarget || isPassReceiverLocked;
+      if (receiving || isSelected) {
+        const marker = receiving ? this.receiverMarker : this.selectedMarker;
+        marker.visible = true;
+        marker.position.set(wx, 47 + Math.sin(this.elapsedTime * 4) * 2, wz);
+      }
+      rig.glowRing.visible = receiving || isSelected || isGoalScorerHighlight;
+      if (receiving) {
         rig.baseRingMat.color.setHex(0x10b981);
         rig.baseRingMat.opacity = 0.98;
         const pulse = 1.05 + Math.sin(this.elapsedTime * 9) * 0.16;
-        rig.baseRing.scale.set(pulse, pulse, 1);
+        rig.baseRing.scale.set(pulse, 1, pulse);
         rig.glowRingMat.color.setHex(0x10b981);
-        rig.glowRingMat.opacity = 0.55 + Math.sin(this.elapsedTime * 9) * 0.25;
-        rig.glowRing.scale.set(pulse * 1.18, pulse * 1.18, 1);
+        rig.glowRingMat.opacity = 0.38 + Math.sin(this.elapsedTime * 9) * 0.15;
+        rig.glowRing.scale.set(pulse * 1.12, 1, pulse * 1.12);
         rig.jerseyMat.emissive.setHex(0x10b981);
         rig.jerseyMat.emissiveIntensity = 0.28;
       } else if (isSelected || isGoalScorerHighlight) {
@@ -2942,10 +2975,10 @@ export class Pitch3DSceneController {
         rig.baseRingMat.color.setHex(selHex);
         rig.baseRingMat.opacity = 0.98;
         const pulse = 1.06 + Math.sin(this.elapsedTime * 7) * 0.1;
-        rig.baseRing.scale.set(pulse, pulse, 1);
+        rig.baseRing.scale.set(pulse, 1, pulse);
         rig.glowRingMat.color.setHex(selHex);
-        rig.glowRingMat.opacity = 0.55 + Math.sin(this.elapsedTime * 7) * 0.22;
-        rig.glowRing.scale.set(pulse * 1.15, pulse * 1.15, 1);
+        rig.glowRingMat.opacity = 0.36 + Math.sin(this.elapsedTime * 7) * 0.14;
+        rig.glowRing.scale.set(pulse * 1.10, 1, pulse * 1.10);
         rig.jerseyMat.emissive.setHex(selHex);
         rig.jerseyMat.emissiveIntensity = 0.32 + Math.sin(this.elapsedTime * 7) * 0.12;
       } else if (isClosingDef) {
@@ -3039,12 +3072,9 @@ export class Pitch3DSceneController {
         this.crowdMesh.instanceMatrix.needsUpdate = true;
       }
 
-      if (isGoalCelebration) {
-        const strobe = 1.6 + Math.sin(this.elapsedTime * 16) * 1.1;
-        for (const p of this.floodlightPanels) {
-          p.emissiveIntensity = strobe;
-        }
-      }
+      const normal = stadiumTime === 'night' ? 2.5 : stadiumTime === 'dusk' ? 1.6 : .25;
+      const glow = isGoalCelebration ? .8 + Math.sin(this.elapsedTime * 4) * .46 : 0;
+      for (const p of this.floodlightPanels) p.emissiveIntensity = normal + glow;
     }
 
     // 5. Update 3D Aiming Visuals & Trajectory Dots
@@ -3440,6 +3470,28 @@ export class Pitch3DSceneController {
       lookZ = -10 * scale + THREE.MathUtils.clamp(ballWz * (followStrength * 0.48), -38 * scale, 32 * scale);
     }
 
+    // Fit the playable rectangle at default zoom, including the near goal and corner players.
+    if (!isPenaltyPhase && phase !== 'goal_pause' &&
+        (cameraMode === 'broadcast' || cameraMode === 'tactical' || cameraMode === 'topdown')) {
+      const broadcast = cameraMode === 'broadcast';
+      const tilt = broadcast ? .50 : cameraMode === 'tactical' ? .28 : .01;
+      const shift = broadcast ? 78 : cameraMode === 'tactical' ? 46 : 0;
+      const pan = broadcast ? 14 : 0;
+      const distance = fitPitch(aspect, this.camera.fov, PITCH_W / 2 + 15, TURF_H / 2 + 15,
+        tilt, shift, pan) / zoomDiv;
+      lookZ = shift;
+      lookX = broadcast ? THREE.MathUtils.clamp(ballWx * .06, -pan, pan) : 0;
+      targetX = lookX;
+      lookY = 0;
+      targetY = distance * Math.cos(tilt);
+      targetZ = shift + distance * Math.sin(tilt);
+    }
+    if (this.initialFrame) {
+      this.camPos.set(targetX,targetY,targetZ);
+      this.camLookAt.set(lookX,lookY,lookZ);
+      this.initialFrame = false;
+    }
+
     // Smooth low-frequency damping prevents any sudden camera jumps on shot release or turn change
     const lambda =
       phase === 'goal_pause' || isPenaltyPhase
@@ -3497,8 +3549,11 @@ export class Pitch3DSceneController {
       this.jumbotronTexture.dispose();
       this.jumbotronTexture = null;
     }
+    this.environmentTarget?.dispose();
+    this.turfBumpMap?.dispose();
     this.pmremGenerator.dispose();
     this.renderer.dispose();
+    this.renderer.domElement.remove();
   }
 }
 

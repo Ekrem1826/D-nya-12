@@ -17,6 +17,8 @@ import {
   PLAYERS_PER_TEAM,
   TOP_PENALTY_BOX_BOTTOM,
   BOTTOM_PENALTY_BOX_TOP,
+  CENTER_X,
+  POST_RADIUS,
   PITCH_LEFT,
   PITCH_RIGHT,
   PITCH_TOP,
@@ -35,6 +37,7 @@ import {
   getBenchSubOptionsForTeamSize,
 } from './constants.ts';
 import {
+  PLAYER_WALL_BOUNCE_RETENTION,
   resetDisks,
   setupPenaltyKickDisks,
   isKeeperInOwnPenaltyBox,
@@ -74,7 +77,7 @@ test('Each team has 8 players including 2 Stopers (total 17 disks with ball) and
 
   assert.equal(disks[16].ball, true);
   assert.equal(disks[16].r, BALL_RADIUS);
-  assert.equal(BALL_RADIUS, 8);
+  assert.equal(BALL_RADIUS, 6.5);
   assert.equal(disks[16].m, 0.40);
   assert.equal(disks[16].k, 1.12);
   assert.equal(disks[0].k, 2.50);
@@ -180,7 +183,7 @@ test('All 8 roles have defined stats and attributes including 2 Stopers and #10 
   assert.equal(ROLES.length, 8);
   assert.equal(PLAYER_RADIUS, 19);
   assert.equal(PASS_CONTACT_RADIUS, 57);
-  assert.equal(PASS_MAX_DISTANCE, 480);
+  assert.equal(PASS_MAX_DISTANCE, 540);
   assert.equal(ROLES[0].name, 'Kaleci');
   assert.equal(ROLES[1].name, 'Sol Stoper');
   assert.equal(ROLES[2].name, 'Sağ Stoper');
@@ -196,8 +199,8 @@ test('Ball bounces off goal post and triggers postHit flag', () => {
   const disks = resetDisks();
   const ball = disks[disks.length - 1];
 
-  ball.x = 180;
-  ball.y = 81;
+  ball.x = GOAL_LEFT;
+  ball.y = PITCH_TOP + ball.r + POST_RADIUS - 0.25;
   ball.vx = 0;
   ball.vy = -180;
 
@@ -347,14 +350,15 @@ test('Magnetic Pass Reception (Snap-to-Control), Anti-Pinch Ball De-Wedging, and
   assert.equal(twoDefenders.length, 2, 'Must return 2 closest outfield pressing defenders');
   assert.notEqual(twoDefenders[0], twoDefenders[1], 'Two pressing defenders must be distinct players');
 
-  disks[5].x = 282;
+  // Use the left channel, clear of the new 460 x 780 kickoff positions.
+  disks[5].x = 142;
   disks[5].y = 540;
-  disks[6].x = 250;
+  disks[6].x = 110;
   disks[6].y = 420;
   disks[6].vx = 0;
   disks[6].vy = 0;
 
-  ball.x = 282;
+  ball.x = 142;
   ball.y = 425;
   ball.vx = 0;
   ball.vy = -240;
@@ -367,7 +371,7 @@ test('Magnetic Pass Reception (Snap-to-Control), Anti-Pinch Ball De-Wedging, and
     shooterTouchedBall: true,
     lastTouchTeam: 0,
     lastTouchPlayerId: 5,
-    ballStartX: 282,
+    ballStartX: 142,
     ballStartY: 520,
     aimDirX: 0,
     aimDirY: -1,
@@ -470,44 +474,27 @@ test('Penalty Box Freedom, Sweeper-Keeper (Libero Kaleci) Balance Rule, Natural 
   // 4. 3D Penalty Kick Setup positions ball on top penalty spot, shooter behind, keeper on top goal line
   const penSetup = setupPenaltyKickDisks(disks, 0, 7);
   assert.equal(penSetup.shooterDiskIdx, 7);
-  assert.equal(ball.x, 250);
+  assert.equal(ball.x, CENTER_X);
   assert.equal(ball.y, PITCH_TOP + 96);
   assert.equal(disks[penSetup.keeperDiskIdx].y, PITCH_TOP + 24);
 });
 
-test('Goalkeeper lateral goal-line positioning, diving on incoming shot, and returning to home', () => {
+test('Free goalkeeper stays under player control and deflects a shot on contact', () => {
   const disks = resetDisks();
-  const topGK = disks[8];
+  const keeper = disks[8];
   const ball = disks[16];
-  const initialX = topGK.x;
-
-  // 1. Incoming shot angled toward right side of top goal: keeper should dive right and move toward shot X
-  ball.x = initialX + 35;
-  ball.y = 220;
-  ball.vx = 25;
+  keeper.x = CENTER_X + 30;
+  ball.x = keeper.x;
+  ball.y = keeper.y + keeper.r + ball.r + 3;
   ball.vy = -320;
-  for (let i = 0; i < 18; i++) {
-    physicsStep(disks, 1 / 60, null);
-  }
-  assert.ok(topGK.x > initialX + 5, `Expected top GK to move right toward shot, got x=${topGK.x}`);
-  assert.ok(
-    topGK.animState === 'dive_right' || topGK.animState === 'save',
-    `Expected top GK to dive_right or save, got ${topGK.animState}`
-  );
-
-  // 2. When ball stops at center (x = 250), keeper smoothly returns toward center X along goal line
-  ball.x = 250;
-  ball.y = 400;
-  ball.vx = 0;
-  ball.vy = 0;
-  for (let i = 0; i < 60; i++) {
-    physicsStep(disks, 1 / 60, null);
-  }
-  assert.ok(Math.abs(topGK.x - 250) < 3, `Expected top GK to return to center X=250, got ${topGK.x}`);
-  assert.equal(topGK.animState, 'idle', 'Expected top GK animState to recover to idle');
+  physicsStep(disks, 1 / 120, null);
+  assert.equal(keeper.x, CENTER_X + 30);
+  physicsStep(disks, 1 / 120, null);
+  assert.ok(ball.vy > 0, 'Physical contact should return the ball to the pitch');
+  assert.ok(keeper.vy < 0, 'Keeper must receive momentum');
 });
 
-test('Invisible perimeter walls (20-30% speed loss), open goal mouth, crossbar reflection, player boundary stop, and corner stuck nudge', () => {
+test('Invisible perimeter walls (20-30% speed loss), open goal mouth, crossbar reflection, player reflection, and corner stuck nudge', () => {
   const disks = resetDisks();
   const ball = disks[16];
 
@@ -565,7 +552,10 @@ test('Invisible perimeter walls (20-30% speed loss), open goal mouth, crossbar r
   leftBack.vy = 0;
   physicsStep(disks, 1 / 120, null);
   assert.equal(leftBack.x, PITCH_LEFT + leftBack.r, 'Player must be clamped at pitch boundary');
-  assert.equal(leftBack.vx, 0, 'Player must stop at boundary without bouncing outside');
+  // The free-player rules reflect players with 82% retention in addition to turf drag.
+  assert.equal(PLAYER_WALL_BOUNCE_RETENTION, 0.82);
+  assert.ok(leftBack.vx > 310 && leftBack.vx <= 400 * PLAYER_WALL_BOUNCE_RETENTION);
+  assert.equal(leftBack.vy, 0);
 
   // 6. Stuck ball in corner is nudged toward closest player
   ball.x = PITCH_LEFT + ball.r + 2;
@@ -606,30 +596,24 @@ test('A.1 Kit Color Clash Detection & Away Kit Resolution for all 32 teams', () 
   assert.equal(getContrastingTextColor('#1e3a8a'), '#facc15');
 });
 
-test('A.2 Goalkeeper Stuck Ball Auto-Clearance after 1.8s and anti-overlap', () => {
+test('A.2 No artificial keeper clearance. Only a stationary ball trapped at a wall gets a nudge', () => {
   const disks = resetDisks();
-  const gk0 = disks[0];
-  const ball = disks[disks.length - 1];
-
-  // Place ball right on/in front of bottom GK with near-zero velocity
-  ball.x = gk0.x;
-  ball.y = gk0.y - 6;
-  ball.vx = 1;
-  ball.vy = 1;
-
-  // Step 1: 1.0s elapsed -> separates overlap immediately, accumulates timer (< 1.8s)
-  const step1 = checkAndClearGoalkeeperStuckBall(disks, 0, 1.0, 1.8);
-  assert.equal(step1.cleared, false);
-  assert.ok(step1.nextTimer >= 0.99);
-  assert.ok(Math.hypot(ball.x - gk0.x, ball.y - gk0.y) >= gk0.r + ball.r);
-
-  // Step 2: another 0.9s elapsed (>= 1.8s total) -> GK automatically clears ball toward midfield
-  const step2 = checkAndClearGoalkeeperStuckBall(disks, step1.nextTimer, 0.9, 1.8);
-  assert.equal(step2.cleared, true);
-  assert.equal(step2.keeperTeam, 0);
-  assert.equal(step2.nextTimer, 0);
-  assert.ok(ball.vy < -250, `Expected GK clearance toward midfield (vy < -250), got vy=${ball.vy}`);
-  assert.equal(gk0.animState, 'save');
+  const gk = disks[0];
+  const ball = disks.at(-1)!;
+  ball.x = gk.x;
+  ball.y = gk.y - gk.r - ball.r - 1;
+  ball.vx = ball.vy = 0;
+  const open = checkAndClearGoalkeeperStuckBall(disks, 2, 1);
+  assert.deepEqual(open, { cleared: false, keeperTeam: null, nextTimer: 0 });
+  assert.equal(ball.vy, 0);
+  ball.x = PITCH_LEFT + ball.r;
+  ball.y = PITCH_TOP + ball.r;
+  const waiting = checkAndClearGoalkeeperStuckBall(disks, 0, 2);
+  assert.equal(waiting.nextTimer, 2);
+  assert.equal(waiting.cleared, false);
+  const nudge = checkAndClearGoalkeeperStuckBall(disks, waiting.nextTimer, 0.4);
+  assert.deepEqual(nudge, { cleared: true, keeperTeam: null, nextTimer: 0 });
+  assert.ok(ball.vx > 0 && ball.vy > 0);
 });
 
 test('A.3 Pass System Overhaul: Billiard impact pass lock, opponent lane-block, and anti-goal-hijack', () => {

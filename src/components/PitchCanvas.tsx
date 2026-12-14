@@ -87,6 +87,7 @@ interface PitchCanvasProps {
   oppFormation: TacticalFormation;
   roundLabel: string;
   isGroupStage?: boolean;
+  standalone?: boolean;
   passMode?: boolean;
   showTrajectory?: boolean;
   difficulty?: number; // 0: Kolay, 1: Normal, 2: Zor
@@ -211,6 +212,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   oppFormation,
   roundLabel,
   isGroupStage = false,
+  standalone = false,
   passMode = true,
   showTrajectory = true,
   difficulty = 1,
@@ -292,9 +294,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       typeof window !== 'undefined' && window.location.search.includes('autostart=1');
     return !s.tutorialSeen && !isAuto && !isFreeKickMode;
   });
-  const [showMiniRingLegend, setShowMiniRingLegend] = useState<boolean>(
-    () => !loadSettings().tutorialSeen && !isFreeKickMode
-  );
+  const [graphicsFailed, setGraphicsFailed] = useState(false);
   const [summaryData, setSummaryData] = useState<{
     myScore: number;
     oppScore: number;
@@ -400,7 +400,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     showSubModal ||
     showTacticsModal ||
     showHalftimeModal ||
-    freeKickSummaryOpen;
+    freeKickSummaryOpen || Boolean(summaryData) || graphicsFailed;
 
   // Screen Wake Lock API: Prevent screen dimming/sleep during active match on Android/mobile WebView
   useEffect(() => {
@@ -481,9 +481,18 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     };
 
+    const back = (e: Event) => {
+      e.preventDefault();
+      handlePopState();
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') back(e); };
+    window.addEventListener('fiske-back', back);
+    window.addEventListener('keydown', escape);
     window.addEventListener('popstate', handlePopState);
     return () => {
       window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('fiske-back', back);
+      window.removeEventListener('keydown', escape);
     };
   }, []);
 
@@ -1222,12 +1231,15 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     if (!container) return;
 
     const initialSettings = loadSettings();
-    const scene3D = new Pitch3DScene(
-      container,
-      myTeam,
-      oppTeam,
-      initialSettings.stadiumTime
-    );
+    let scene3D: Pitch3DScene;
+    try {
+      scene3D = new Pitch3DScene(container, myTeam, oppTeam, initialSettings.stadiumTime,
+        initialSettings.graphicsQuality, teamSize);
+    } catch (error) {
+      console.error('3B saha açılamadı', error);
+      setGraphicsFailed(true);
+      return;
+    }
     scene3DRef.current = scene3D;
 
     const ro = new ResizeObserver((entries) => {
@@ -2953,9 +2965,25 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       g.hitstopTimer = 0;
     };
 
+    const suspend = () => {
+      resetTimingAccumulators();
+      const g = gameRef.current;
+      g.isDragging = false;
+      pinchStartDistRef.current = null;
+      setDragCancelUi({ active: false, inCancelZone: false });
+      if (!isPausedRef.current && g.phase !== 'halftime_pause') {
+        isPausedRef.current = true;
+        setIsPaused(true);
+      }
+      sound.stopAmbience();
+    };
     const handleVisibilityChange = () => {
       resetTimingAccumulators();
+      if (document.hidden) suspend();
+      else if (settingsRef.current.musicEnabled) sound.startAmbience();
     };
+    window.addEventListener('fiske-suspend', suspend);
+    let lastPaint = -Infinity;
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', resetTimingAccumulators);
@@ -2977,8 +3005,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
       const dt = Math.max(0.001, Math.min(0.05, rawElapsed));
 
-      updateLoop(dt);
-      render3D(dt);
+      if (!document.hidden) {
+        updateLoop(dt);
+        // No need for full-speed WebGL while a sheet covers the pitch.
+        if (!isPausedRef.current || now - lastPaint >= 250) {
+          render3D(dt);
+          lastPaint = now;
+        }
+      }
 
       animationFrameId = requestAnimationFrame(loop);
     };
@@ -2986,6 +3020,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     animationFrameId = requestAnimationFrame(loop);
     return () => {
       cancelAnimationFrame(animationFrameId);
+      window.removeEventListener('fiske-suspend', suspend);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', resetTimingAccumulators);
       window.removeEventListener('blur', resetTimingAccumulators);
@@ -3025,6 +3060,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       pinchStartDistRef.current = Math.hypot(dx, dy);
       pinchStartZoomRef.current = scene3DRef.current.getPinchZoom();
       gameRef.current.isDragging = false;
+      setDragCancelUi({ active: false, inCancelZone: false });
     }
   };
 
@@ -3071,7 +3107,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     sound.unlockAudio();
-    if (pinchStartDistRef.current !== null) return;
+    if (!e.isPrimary || pinchStartDistRef.current !== null) return;
     const g = gameRef.current;
     if (isPausedRef.current || g.phase === 'halftime_pause') return;
 
@@ -3200,7 +3236,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     );
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || isPausedRef.current || pinchStartDistRef.current !== null) {
+      handleCancelShot();
+      return;
+    }
     const g = gameRef.current;
     if (!g.isDragging) return;
     g.isDragging = false;
@@ -3647,119 +3687,42 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       : 'Yayın';
 
   return (
-    <div className="flex flex-col items-center justify-between w-full h-full bg-zinc-950 select-none overflow-hidden">
-      {/* Top Broadcast Scoreboard Bar */}
-      <div className="w-full bg-zinc-900/95 border-b border-zinc-800 px-2.5 py-1.5 z-10 shadow-lg shrink-0">
-        <div className="max-w-3xl mx-auto flex flex-col gap-1">
-          {/* Row 1: Round & Full Formation Name + 3 Simplified Controls */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-              <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded">
-                {roundLabel}
-              </span>
-              <button
-                onClick={() => setShowTacticsModal(true)}
-                className="text-[10px] font-bold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 px-2 py-0.5 rounded cursor-pointer transition-colors"
-                title="Diziliş ve Taktiği Değiştir"
-              >
-                📋 {activeDisplayedFormation.shortLabel}
-                {activePendingFormation ? ` ➔ ${activePendingFormation.shortLabel}` : ''}
-              </button>
-              {resolvedKits.isClashResolved && (
-                <span className="text-[9px] font-bold text-sky-300 bg-sky-500/10 border border-sky-500/30 px-1.5 py-0.5 rounded">
-                  👕 Deplasman Forması
-                </span>
-              )}
-              {isExtraTime && (
-                <span className="text-[10px] bg-amber-500 text-zinc-950 px-1.5 py-0.5 rounded font-black">
-                  UZATMA
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                onClick={cycleCameraMode}
-                title="Kamera Açısını Değiştir (6 Kamera Modu)"
-                className="h-8 px-2.5 rounded-lg flex items-center gap-1 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[11px] font-bold transition-colors cursor-pointer"
-              >
-                <Camera className="w-3.5 h-3.5 shrink-0" />
-                <span>{cameraShortLabel}</span>
-              </button>
-
-              <button
-                onClick={() => handleUpdateSettings({ soundEnabled: !settings.soundEnabled })}
-                title={settings.soundEnabled ? 'Sesi Kapat' : 'Sesi Aç'}
-                className="w-8 h-8 rounded-lg flex items-center justify-center bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors cursor-pointer border border-zinc-700"
-              >
-                {settings.soundEnabled ? (
-                  <Volume2 className="w-4 h-4" />
-                ) : (
-                  <VolumeX className="w-4 h-4 text-red-400" />
-                )}
-              </button>
-
-              <button
-                onClick={() => setIsPaused(true)}
-                aria-label="Menü ve Duraklat"
-                title="Duraklat & Maç Menüsü"
-                className="h-8 px-2.5 rounded-lg flex items-center gap-1 bg-zinc-800 hover:bg-zinc-700 text-amber-400 text-[11px] font-black border border-zinc-700 transition-colors cursor-pointer"
-              >
-                <Pause className="w-3.5 h-3.5" />
-                <span>Menü</span>
-              </button>
-            </div>
+    <div className="ff-match safe-area-match flex flex-col items-center w-full h-full select-none overflow-hidden">
+      <header className="ff-score">
+        <div className="ff-score-nav">
+          <button className="ff-formation" onClick={() => setShowTacticsModal(true)} aria-label="Diziliş ve taktik">
+            <span>{isExtraTime ? 'Uzatma' : roundLabel}</span>
+            <b>{activeDisplayedFormation.shortLabel}{activePendingFormation ? ' → ' + activePendingFormation.shortLabel : ''}</b>
+          </button>
+          <button onClick={cycleCameraMode} aria-label="Kamera açısını değiştir"><Camera size={17}/>{cameraShortLabel}</button>
+          <button onClick={() => handleUpdateSettings({ soundEnabled: !settings.soundEnabled })}
+            aria-label={settings.soundEnabled ? 'Sesi kapat' : 'Sesi aç'}>
+            {settings.soundEnabled ? <Volume2 size={18}/> : <VolumeX size={18}/>}
+          </button>
+          <button onClick={() => setIsPaused(true)} aria-label="Menü ve Duraklat">
+            <Pause size={18} fill="currentColor"/>
+          </button>
+        </div>
+        <div className="ff-scoreline">
+          <div data-active={turn === 0}>
+            <TeamFlag flag={myTeam.f} className="w-6 h-4 shrink-0 rounded-sm"/>
+            <span>{myTeam.n}</span>
+            <i style={{background:'linear-gradient(120deg, '+resolvedKits.homePrimary+' 50%, '+resolvedKits.homeSecondary+' 50%)'}}/>
           </div>
-
-          {/* Row 2: Full Team Names & Scoreboard (With Resolved Kit Colors) */}
-          <div className="flex items-center justify-between gap-2 bg-zinc-950/90 px-3 py-1 rounded-xl border border-zinc-800">
-            <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <span
-                className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40 shadow-sm"
-                style={{
-                  background: `linear-gradient(135deg, ${resolvedKits.homePrimary} 50%, ${resolvedKits.homeSecondary} 50%)`,
-                }}
-              />
-              <TeamFlag flag={myTeam.f} className="w-5 h-3.5" />
-              <span className="font-black text-xs sm:text-sm text-white leading-tight break-words">
-                {myTeam.n}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2.5 shrink-0 px-2">
-              <span className="text-lg sm:text-xl font-black text-amber-400 font-mono leading-none">
-                {score[0]} - {score[1]}
-              </span>
-              <div className="flex items-center gap-1 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">
-                <span className="text-[11px] font-mono font-black text-emerald-400">
-                  {footballMinute}
-                </span>
-                <span className="text-zinc-600 text-[10px]">|</span>
-                <span
-                  className={`text-[11px] font-mono font-bold ${
-                    turnTimeLeft <= 3 ? 'text-red-400 animate-pulse' : 'text-zinc-300'
-                  }`}
-                >
-                  {turnTimeLeft}sn
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1 text-right">
-              <span className="font-black text-xs sm:text-sm text-white leading-tight break-words">
-                {oppTeam.n}
-              </span>
-              <TeamFlag flag={oppTeam.f} className="w-5 h-3.5" />
-              <span
-                className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40 shadow-sm"
-                style={{
-                  background: `linear-gradient(135deg, ${resolvedKits.awayPrimary} 50%, ${resolvedKits.awaySecondary} 50%)`,
-                }}
-              />
-            </div>
+          <strong>{score[0]} <small>–</small> {score[1]}</strong>
+          <div data-active={turn === 1} title={resolvedKits.isClashResolved ? 'Deplasman forması' : oppTeam.n}>
+            <i style={{background:'linear-gradient(120deg, '+resolvedKits.awayPrimary+' 50%, '+resolvedKits.awaySecondary+' 50%)'}}/>
+            <span>{oppTeam.n}</span>
+            <TeamFlag flag={oppTeam.f} className="w-6 h-4 shrink-0 rounded-sm"/>
           </div>
         </div>
-      </div>
+        {!isFreeKickMode && <div className="ff-status">
+          <b>{footballMinute}</b>
+          <span role="status">{statusMessage}</span>
+          <b data-urgent={turnTimeLeft <= 3}>{turnTimeLeft} sn</b>
+          <button aria-label="Oyun rehberi" onClick={() => setShowTutorialModal(true)}><HelpCircle size={17}/></button>
+        </div>}
+      </header>
 
       {/* Main 3D WebGL Stadium & Pitch Area */}
       <div className="relative flex-1 w-full flex items-center justify-center overflow-hidden bg-zinc-950">
@@ -3768,7 +3731,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
+          onPointerCancel={handleCancelShot}
+          onLostPointerCapture={handleCancelShot}
+          onTouchCancel={handleTouchEnd}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -3776,29 +3741,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           className="w-full h-full touch-none cursor-grab active:cursor-grabbing"
         />
 
-        {/* Full-Text Top Notification Banner (Fixed h-9 height to prevent layout shifts, zero backdrop-blur over WebGL) */}
+        {graphicsFailed && <div role="alert" className="absolute inset-0 z-[70] bg-slate-950 flex flex-col items-center justify-center text-center px-6 gap-4">
+          <h2 className="text-xl font-black">3B saha açılamadı</h2>
+          <p className="text-sm">WebGL 2 desteğini kontrol et. Android kullanıyorsan sistem WebView bileşenini güncelleyip yeniden dene.</p>
+          <button className="p-3 bg-amber-300 text-black font-bold rounded-xl" onClick={onForfeit}>Geri dön</button>
+        </div>}
         <div className="absolute top-2 inset-x-2 flex flex-col items-center gap-1 pointer-events-none z-20">
-          <div className="max-w-lg w-full h-9 min-h-[36px] max-h-[36px] overflow-hidden bg-zinc-950/92 border border-zinc-700/80 px-3 rounded-xl shadow-lg flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  turn === 0 ? 'bg-amber-400 animate-ping' : 'bg-cyan-400 animate-ping'
-                }`}
-              />
-              <span className="text-[11px] sm:text-xs font-bold text-zinc-100 truncate">
-                {statusMessage}
-              </span>
-            </div>
-            <button
-              onClick={() => setShowTutorialModal(true)}
-              className="pointer-events-auto shrink-0 text-[10px] font-bold text-sky-300 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer"
-              title="Halka Renkleri ve Oyun Rehberi"
-            >
-              <HelpCircle className="w-3 h-3" />
-              <span>Rehber</span>
-            </button>
-          </div>
-
           {/* "🎯 Frikik & Hedef" 10-Shot Training Mode Top HUD & Curve (Falso) Selector */}
           {isFreeKickMode && (
             <div className="max-w-lg w-full bg-zinc-950/92 border border-amber-400/70 px-3 py-2 rounded-2xl shadow-xl pointer-events-auto flex flex-col gap-1.5">
@@ -3965,40 +3913,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             </div>
           )}
 
-          {/* First-Match Ring Colors Mini Guide Pill */}
-          {showMiniRingLegend && !penaltyState && (
-            <div className="max-w-lg w-full bg-zinc-900/95 border border-amber-500/40 px-2.5 py-1 rounded-lg shadow-md flex items-center justify-between gap-2 pointer-events-auto">
-              <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-bold text-zinc-200">
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block shadow-[0_0_6px_#fbbf24]" />
-                  Sarı: Seçili Oyuncu
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block" />
-                  Yeşil: Pas Hedefi
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-sky-400 inline-block" />
-                  Mavi: Takımımız
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" />
-                  Kırmızı: Rakip
-                </span>
-              </div>
-              <button
-                onClick={() => {
-                  setShowMiniRingLegend(false);
-                  handleUpdateSettings({ tutorialSeen: true });
-                }}
-                className="text-zinc-400 hover:text-white p-0.5 cursor-pointer"
-                title="Gizle"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
           {/* Event / Ability / Pass Banner */}
           {passBanner && !goalBanner && (
             <div className="bg-emerald-500/95 text-zinc-950 font-black text-xs sm:text-sm px-4 py-1.5 rounded-xl shadow-xl border border-emerald-200">
@@ -4086,7 +4000,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
         {/* 45th Minute Halftime Break Overlay Modal */}
         {showHalftimeModal && !showSubModal && !showTacticsModal && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-40 p-4 overflow-y-auto touch-pan-y">
+          <div className="fixed inset-0 flex items-center justify-center bg-black/80 z-40 p-4 overflow-y-auto touch-pan-y">
             <div className="w-full max-w-md bg-zinc-900 border-2 border-amber-400 rounded-2xl p-5 text-white shadow-2xl text-center">
               <div className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-md mb-1.5 bg-amber-500/20 text-amber-300 border border-amber-500/40">
                 45&apos; İLK YARI SONU
@@ -4239,66 +4153,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         )}
 
         {/* First-Match Interactive Tutorial & Ring Colors Guide Modal */}
-        {showTutorialModal && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-md z-50 p-4 overflow-y-auto touch-pan-y">
-            <div className="w-full max-w-md max-h-[90vh] overflow-y-auto touch-pan-y scrollable-view bg-zinc-900 border-2 border-amber-400 rounded-2xl p-5 text-white shadow-2xl">
-              <div className="text-[10px] font-black uppercase tracking-widest text-amber-400 mb-1">
-                İLK MAÇ ÖĞRETİCİSİ & REHBER
-              </div>
-              <h3 className="text-lg font-black mb-3">NASIL OYNANIR & HALKA RENKLERİ</h3>
-
-              <div className="space-y-2.5 text-xs text-zinc-200 mb-4">
-                <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 space-y-1.5">
-                  <div className="font-black text-amber-300 mb-1">🎨 Oyuncu Halka Renkleri</div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] shrink-0" />
-                    <span>
-                      <strong>Sarı Parlayan Halka:</strong> Şu an seçili olan oyuncunuz.
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-emerald-400 shrink-0" />
-                    <span>
-                      <strong>Yeşil Halka:</strong> Pas atabileceğiniz uygun takım arkadaşınız
-                      (isabetli pasta ekstra hamle hakkı kazanırsınız!).
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-sky-400 shrink-0" />
-                    <span>
-                      <strong>Mavi Halka:</strong> Sizin takımınızın oyuncuları.
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-red-500 shrink-0" />
-                    <span>
-                      <strong>Kırmızı / Turuncu Halka:</strong> Rakip takım ve pres yapan oyuncular.
-                    </span>
-                  </div>
-                </div>
-
-                <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 space-y-1">
-                  <div>
-                    🎯 <strong>Şut & Pas:</strong> Sahadaki oyuncunuza dokunun veya alt çubuktan
-                    seçin; parmağınızı geriye çekip bırakarak vurun.
-                  </div>
-                  <div>
-                    🧤 <strong>Özgür Kaleci & Ceza Sahası Kuralı:</strong> Kaleciniz özel gücü
-                    olmadan diğer tüm oyuncular gibi hareket eder, pas alıp verebilir ve hem ceza
-                    sahası içinde hem dışında kalabilir. Diğer oyuncular ise ceza sahasına
-                    girerlerse hamle sonunda eski yerlerine dönerler.
-                  </div>
-                  <div>
-                    ⚡ <strong>Özel Yetenekler:</strong> Maçta 1 kez <em>Süper Şut</em> (Forvet) ve{' '}
-                    <em>Falsolu Pas</em> (On Numara) kullanabilirsiniz.
-                  </div>
-                  <div>
-                    🔄 <strong>Kondisyon & Değişiklik:</strong> Oyuncuların üstündeki kondisyon
-                    çubuğu azaldığında <em>Değiştir</em> butonuyla yedekleri oyuna alın.
-                  </div>
-                </div>
-              </div>
-
+        {showTutorialModal && !graphicsFailed && (
+          <div className="fixed inset-0 flex items-center justify-center bg-black/80 z-50 p-4">
+            <div className="ff-sheet scrollable-view">
+              <header><h2>İlk vuruş</h2><button aria-label="Kapat" onClick={dismissTutorial}><X size={19}/></button></header>
+              <h3>1 · Oyuncunu seç</h3>
+              <p>Oyuncuya veya forma numarasına dokun. Seçtiğin oyuncunun üstünde beyaz bir ok belirir.</p>
+              <h3>2 · Çek ve bırak</h3>
+              <p>Hedefin tersine çekip bırak. Daha uzun çekiş daha güçlü bir vuruş yapar. Parmağını başladığın yere getirerek iptal edebilirsin.</p>
+              <h3>3 · Pas hedefini izle</h3>
+              <p>{passMode ? 'Çift çizgi pas hedefini gösterir. Pas tamamlanırsa ek vuruşu yalnızca topu alan oyuncu yapar.' : 'Ek pas hakkı bu maçta kapalı.'}</p>
+              <p>İki parmakla yakınlaştırabilir, kamera düğmesiyle açıyı değiştirebilirsin.</p>
               <button
                 onClick={dismissTutorial}
                 className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black rounded-xl text-sm shadow-lg transition-all cursor-pointer"
@@ -4390,6 +4255,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           onUpdateSettings={handleUpdateSettings}
           onResume={() => setIsPaused(false)}
           onRestart={handleRestartMatch}
+          standalone={standalone}
           onQuitToMenu={onForfeit}
           onChangeFormation={() => {
             setIsPaused(false);
@@ -4411,10 +4277,10 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       )}
 
       {/* Bottom Player Selection & Active Abilities Dock */}
-      <div className="w-full bg-zinc-900/95 border-t border-zinc-800 px-2 py-1.5 z-10 shrink-0">
+      <div className="ff-dock w-full px-2 py-1.5 z-10 shrink-0">
         <div className="max-w-3xl mx-auto flex flex-col gap-1.5">
           {/* Row 1: Selected Player Attributes + Active Abilities (C.9) + Quick Actions (Fixed h-8 height, no wrap) */}
-          <div className="flex items-center justify-between gap-1 px-0.5 h-8 min-h-[32px] max-h-[32px] overflow-hidden flex-nowrap">
+          <div className="ff-tools flex items-center justify-between gap-1 px-0.5">
             <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
               {isTwoPlayer && (
                 <span className="inline-flex items-center text-[9px] font-black px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
@@ -4465,6 +4331,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                 return (
                   <button
                     key={ab.id}
+                    aria-pressed={ab.active} aria-label={ab.shortText}
                     disabled={!isHumanTurnNow || isUsed}
                     onClick={() => handleActivateAbility(ab.id)}
                     className={`h-7 px-1.5 rounded-lg text-[10px] font-black border flex items-center gap-0.5 transition-all cursor-pointer shrink-0 ${
@@ -4526,6 +4393,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                   key={idx}
                   disabled={!isHumanTurnNow}
                   onClick={() => handleSelectRoleButton(idx)}
+                  aria-pressed={isSelected}
+                  aria-label={slot.number + ' ' + slot.name + ', kondisyon %' + stam}
                   title={`${slot.number} ${slot.name} (${slot.roleTitle})`}
                   className={`min-h-[46px] rounded-xl font-black transition-all flex flex-col items-center justify-center border relative overflow-hidden ${
                     isSelected

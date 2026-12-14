@@ -10,6 +10,8 @@ import {
   getFictionalPlayerName,
 } from './game/constants';
 import { PitchCanvas, MatchStats } from './components/PitchCanvas';
+import { Home, HomePanel } from './components/Home';
+import { TeamPicker } from './components/TeamPicker';
 import { QuickMatchModal } from './components/QuickMatchModal';
 import { TeamFlag } from './components/TeamFlag';
 import {
@@ -17,7 +19,6 @@ import {
   saveSettings,
   CameraViewMode,
   TeamSizeOption,
-  GraphicsQuality,
   MatchDurationMinutesOption,
   MATCH_DURATION_MINUTES_OPTIONS,
 } from './game/settings';
@@ -299,9 +300,9 @@ export function App() {
   const [isTwoPlayerMatch, setIsTwoPlayerMatch] = useState<boolean>(false);
   const [isFreeKickMode, setIsFreeKickMode] = useState<boolean>(false);
   const [showQuickMatchModal, setShowQuickMatchModal] = useState<boolean>(false);
-  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(
-    () => loadSettings().graphicsQuality || 'medium'
-  );
+  const [homePanel, setHomePanel] = useState<HomePanel>(null);
+  const [quickMode, setQuickMode] = useState<'quick' | 'twoPlayer'>('quick');
+  const [isExhibition, setIsExhibition] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
@@ -371,11 +372,6 @@ export function App() {
     saveSettings({ matchDurationMinutes: mins });
   };
 
-  const handleGraphicsQualityChange = (quality: GraphicsQuality) => {
-    setGraphicsQuality(quality);
-    saveSettings({ graphicsQuality: quality });
-  };
-
   const toggleFullscreen = async () => {
     try {
       if (!document.fullscreenElement) {
@@ -401,12 +397,14 @@ export function App() {
     view,
     showCareerModal,
     showQuickMatchModal,
+    homePanel,
     pendingTeamForSetup,
   });
   appNavStateRef.current = {
     view,
     showCareerModal,
     showQuickMatchModal,
+    homePanel,
     pendingTeamForSetup,
   };
 
@@ -421,7 +419,9 @@ export function App() {
     const handleAppPopState = () => {
       const st = appNavStateRef.current;
       if (st.view === 'match') return;
-      if (st.showCareerModal) {
+      if (st.homePanel) {
+        setHomePanel(null);
+      } else if (st.showCareerModal) {
         setShowCareerModal(false);
       } else if (st.showQuickMatchModal) {
         setShowQuickMatchModal(false);
@@ -439,8 +439,21 @@ export function App() {
       }
     };
 
+    const handleBack = (e: Event) => {
+      const st = appNavStateRef.current;
+      if (st.view === 'title' && !st.homePanel && !st.showCareerModal && !st.showQuickMatchModal) return;
+      e.preventDefault();
+      handleAppPopState();
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') handleBack(e); };
+    window.addEventListener('fiske-back', handleBack);
+    window.addEventListener('keydown', escape);
     window.addEventListener('popstate', handleAppPopState);
-    return () => window.removeEventListener('popstate', handleAppPopState);
+    return () => {
+      window.removeEventListener('fiske-back', handleBack);
+      window.removeEventListener('keydown', escape);
+      window.removeEventListener('popstate', handleAppPopState);
+    };
   }, [view]);
 
   const handlePassModeToggle = () => {
@@ -531,7 +544,9 @@ export function App() {
 
   // Save tournament state whenever key progression changes
   useEffect(() => {
-    if (groupTeams.length === 0 || isTwoPlayerMatch || isFreeKickMode) return;
+    // Exhibition matches and setup previews reuse the team state. Only persist a live cup.
+    if ((view !== 'hub' && view !== 'tactics') || groupTeams.length !== 4 ||
+        eliminatedMessage || tournamentFinishOutcome || isExhibition || isFreeKickMode) return;
     try {
       const payload: SavedTournamentState = {
         myTeamId: myTeam.id,
@@ -619,6 +634,10 @@ export function App() {
     tournamentGroupUndefeated,
     isThirdPlaceMatch,
     topScorers,
+    view,
+    eliminatedMessage,
+    tournamentFinishOutcome,
+    isExhibition,
     isTwoPlayerMatch,
     isFreeKickMode,
   ]);
@@ -1035,10 +1054,18 @@ export function App() {
     setOppFormationIdx(awayFormIdx >= 0 ? awayFormIdx : 0);
     setMyTeam(homeTeam);
     setCurrentOpp(awayTeam);
+    setIsExhibition(true);
     setIsTwoPlayerMatch(twoPlayer);
     setIsFreeKickMode(false);
     setShowQuickMatchModal(false);
     setView('match');
+  };
+
+  const exitFriendly = () => {
+    setIsExhibition(false);
+    setIsTwoPlayerMatch(false);
+    setIsFreeKickMode(false);
+    setView('title');
   };
 
   // Launch "🎯 Frikik & Hedef" Single-Player Skill/Training Mode
@@ -1097,11 +1124,8 @@ export function App() {
     stats?: MatchStats,
     penaltyScore?: [number, number]
   ) => {
-    // If local 2-player exhibition match or Free Kick training mode, return to title
-    if (isTwoPlayerMatch || isFreeKickMode) {
-      setIsTwoPlayerMatch(false);
-      setIsFreeKickMode(false);
-      setView('title');
+    if (isExhibition || isFreeKickMode) {
+      exitFriendly();
       return;
     }
 
@@ -1664,7 +1688,7 @@ export function App() {
     if (!pendingTeamForSetup) return null;
     return (
       <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto touch-pan-y">
-        <div className="w-full max-w-md bg-zinc-900 border-2 border-amber-400 rounded-3xl p-6 text-white shadow-2xl">
+        <div role="dialog" aria-modal="true" aria-label="Turnuva ayarları" className="w-full max-w-md max-h-[90dvh] scrollable-view bg-zinc-900 border-2 border-amber-400 rounded-3xl p-5 text-white shadow-2xl">
           <div className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-widest text-amber-400 mb-1">
             <TeamFlag flag={pendingTeamForSetup.f} className="w-5 h-3.5" />
             <span>{pendingTeamForSetup.n} SEÇİLDİ</span>
@@ -1672,6 +1696,7 @@ export function App() {
           <h3 className="text-2xl font-black mb-1">{STRINGS.tournamentSetup.modalTitle}</h3>
           <p className="text-xs text-zinc-400 mb-4">{STRINGS.tournamentSetup.modalSubtitle}</p>
 
+          {hasSavedTournament && <p role="note" className="text-xs mb-4 text-amber-200">Başladığında yeni turnuva mevcut kaydın yerini alacak.</p>}
           {/* Question 1: Kaç takım katılsın? (8 / 16 / 32) */}
           <div className="mb-4">
             <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
@@ -1786,275 +1811,42 @@ export function App() {
     );
   };
 
-  // 1. TITLE SCREEN
   if (view === 'title') {
-    return (
-      <div className="h-dvh w-full overflow-y-auto touch-pan-y scrollable-view bg-[radial-gradient(circle_at_center,#064e3b_0%,#022c22_60%,#09090b_100%)] flex flex-col items-center p-4 py-8 text-white select-none">
-        {unlockedToast && (
-          <div className="fixed top-4 z-50 bg-amber-400 text-zinc-950 font-black text-xs px-4 py-2 rounded-xl shadow-2xl">
-            {unlockedToast}
-          </div>
-        )}
-        {renderCareerModal()}
-        <QuickMatchModal
-          isOpen={showQuickMatchModal}
-          mode="twoPlayer"
-          initialMatchDurationMinutes={matchDurationMinutes}
-          onClose={() => setShowQuickMatchModal(false)}
-          onStartMatch={handleStartQuickMatch}
-        />
-
-        <div className="max-w-lg w-full my-auto bg-zinc-900/90 border-2 border-amber-500/40 rounded-3xl p-6 sm:p-8 text-center shadow-[0_25px_70px_rgba(0,0,0,0.85)] backdrop-blur-md">
-          <div className="inline-flex items-center gap-2 bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs font-black uppercase tracking-widest px-3.5 py-1.5 rounded-xl mb-3">
-            <span>🏆 2026 DÜNYA KUPASI</span>
-            <span className="text-amber-200/80">• ⏱️ Her Maç {matchDurationMinutes} Dakika</span>
-          </div>
-          <h1 className="text-4xl sm:text-5xl font-black tracking-tight text-transparent bg-clip-text bg-gradient-to-b from-white via-amber-200 to-amber-500 drop-shadow mb-2">
-            3D FİSKE FUTBOL
-          </h1>
-          <p className="text-zinc-300 text-sm mb-5">
-            Ülkeni seç, 5-8 kişilik kadronu ve taktiğini kur, gruplardan çıkıp Dünya Kupası&apos;nı
-            kaldır!
-          </p>
-
-          {/* Game Mode & AI Difficulty Options */}
-          <div className="bg-zinc-950/80 border border-zinc-800 rounded-2xl p-4 mb-5 text-left space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-black uppercase tracking-wider text-amber-400">
-                  Paslı Oyun Sistemi
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  Takım arkadaşına isabetli pasta ekstra hamle hakkı verir
-                </div>
-              </div>
-              <button
-                onClick={handlePassModeToggle}
-                className={`px-3.5 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer shrink-0 border ${
-                  passMode
-                    ? 'bg-emerald-500 text-zinc-950 border-emerald-300'
-                    : 'bg-zinc-800 text-zinc-400 border-zinc-700'
-                }`}
-              >
-                {passMode ? 'AÇIK' : 'KAPALI'}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 pt-2 border-t border-zinc-800/80">
-              <div>
-                <div className="text-xs font-black uppercase tracking-wider text-sky-400">
-                  Atış Yönü Kılavuzu
-                </div>
-                <div className="text-[11px] text-zinc-400">
-                  Nişan alırken topun gideceği yönü ve pas hedefini gösterir
-                </div>
-              </div>
-              <button
-                onClick={handleTrajectoryToggle}
-                className={`px-3.5 py-1.5 rounded-xl font-black text-xs transition-all cursor-pointer shrink-0 border ${
-                  showTrajectory
-                    ? 'bg-sky-400 text-zinc-950 border-sky-200'
-                    : 'bg-zinc-800 text-zinc-400 border-zinc-700'
-                }`}
-              >
-                {showTrajectory ? 'AÇIK' : 'KAPALI'}
-              </button>
-            </div>
-
-            <div className="pt-2 border-t border-zinc-800/80">
-              <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
-                Yapay Zekâ Zorluk Seviyesi
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                {[0, 1, 2].map((dIdx) => {
-                  const active = difficulty === dIdx;
-                  return (
-                    <button
-                      key={dIdx}
-                      onClick={() => handleDifficultyChange(dIdx)}
-                      className={`py-2 px-2 rounded-xl border text-center transition-all cursor-pointer ${
-                        active
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-300 font-black shadow'
-                          : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700 font-bold'
-                      }`}
-                    >
-                      <div className="text-xs">{DIFFICULTY_NAMES[dIdx]}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="pt-2 border-t border-zinc-800/80">
-              <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
-                {STRINGS.tournamentSetup.matchDurationLabel}
-              </div>
-              <div className="grid grid-cols-4 gap-2">
-                {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => {
-                  const active = matchDurationMinutes === mins;
-                  return (
-                    <button
-                      key={mins}
-                      onClick={() => handleMatchDurationChange(mins)}
-                      className={`py-2 px-2 rounded-xl border text-center transition-all cursor-pointer ${
-                        active
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-300 font-black shadow'
-                          : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700 font-bold'
-                      }`}
-                    >
-                      <div className="text-xs">{mins} dk</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="pt-2 border-t border-zinc-800/80">
-              <div className="flex items-center justify-between mb-2">
-                <div className="text-xs font-black uppercase tracking-wider text-emerald-300">
-                  Grafik Kalitesi (Android / WebView FPS)
-                </div>
-                <button
-                  onClick={toggleFullscreen}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black border transition-all cursor-pointer ${
-                    isFullscreen
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                      : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:border-zinc-500'
-                  }`}
-                >
-                  {isFullscreen ? '🗗 Tam Ekran Kapat' : '⛶ Tam Ekran'}
-                </button>
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { id: 'low', label: 'Düşük' },
-                    { id: 'medium', label: 'Orta' },
-                    { id: 'high', label: 'Yüksek' },
-                  ] as { id: GraphicsQuality; label: string }[]
-                ).map((gq) => {
-                  const active = graphicsQuality === gq.id;
-                  return (
-                    <button
-                      key={gq.id}
-                      onClick={() => handleGraphicsQualityChange(gq.id)}
-                      className={`py-2 px-2 rounded-xl border text-center transition-all cursor-pointer ${
-                        active
-                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 font-black shadow'
-                          : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700 font-bold'
-                      }`}
-                    >
-                      <div className="text-xs">{gq.label}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-2.5">
-            {hasSavedTournament && (
-              <button
-                onClick={loadSavedTournament}
-                className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-zinc-950 font-black text-base rounded-2xl shadow-lg transition-all cursor-pointer"
-              >
-                KAYITLI TURNUVAYA DEVAM ET
-              </button>
-            )}
-            <button
-              onClick={() => setView('select')}
-              className="w-full py-4 bg-gradient-to-r from-amber-500 via-amber-400 to-yellow-500 hover:brightness-110 active:scale-[0.99] text-zinc-950 font-black text-lg rounded-2xl shadow-[0_10px_30px_rgba(245,158,11,0.4)] transition-all cursor-pointer"
-            >
-              {hasSavedTournament ? 'YENİ TURNUVA BAŞLAT' : 'TURNUVAYA BAŞLA'}
-            </button>
-
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <button
-                onClick={() => setShowQuickMatchModal(true)}
-                className="py-3 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 font-black text-xs rounded-2xl transition-all cursor-pointer"
-              >
-                👥 2 KİŞİLİK / HIZLI MAÇ
-              </button>
-              <button
-                onClick={handleStartFreeKickMode}
-                className="py-3 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-black text-xs rounded-2xl transition-all cursor-pointer"
-              >
-                🎯 FRİKİK & HEDEF
-              </button>
-            </div>
-
-            <div className="pt-0.5">
-              <button
-                onClick={() => setShowCareerModal(true)}
-                className="w-full py-2.5 bg-purple-500/20 hover:bg-purple-500/30 border border-purple-400/50 text-purple-200 font-black text-xs rounded-2xl transition-all cursor-pointer"
-              >
-                🏅 BAŞARIMLAR & KOZMETİK
-              </button>
-            </div>
-
-            <div className="pt-1">
-              <a
-                href="/fiske-futbol-tek-dosya.html"
-                download="dunya-kupasi-fiske-futbol-3d.html"
-                className="w-full py-2.5 px-3 bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-700 text-emerald-300 font-black text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2"
-              >
-                <span>📥 TÜM KODU TEK HTML DOSYASI OLARAK İNDİR (10.125 Satır)</span>
-              </a>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+    return <>
+      <Home
+        panel={homePanel} setPanel={setHomePanel} hasSave={hasSavedTournament}
+        preferences={{matchDurationMinutes, difficulty, passEnabled: passMode, aimGuideEnabled: showTrajectory}}
+        onSettings={patch => {
+          if (patch.difficulty !== undefined) setDifficulty(patch.difficulty);
+          if (patch.matchDurationMinutes) setMatchDurationMinutes(patch.matchDurationMinutes);
+          if (patch.passEnabled !== undefined) setPassMode(patch.passEnabled);
+          if (patch.aimGuideEnabled !== undefined) setShowTrajectory(patch.aimGuideEnabled);
+        }}
+        onTournament={() => setView('select')}
+        onContinue={loadSavedTournament}
+        onCareer={() => setShowCareerModal(true)}
+        onQuick={mode => { setQuickMode(mode); setShowQuickMatchModal(true); }}
+        onTraining={handleStartFreeKickMode}
+        fullscreen={isFullscreen} toggleFullscreen={toggleFullscreen}
+      />
+      {unlockedToast && <div role="status" className="fixed top-4 left-4 right-4 z-50 bg-amber-400 text-zinc-950 font-black text-xs p-3 rounded-xl">{unlockedToast}</div>}
+      {renderCareerModal()}
+      {showQuickMatchModal && <QuickMatchModal
+        isOpen mode={quickMode}
+        initialTeamSize={playersPerTeam}
+        initialCameraMode={loadSettings().cameraMode}
+        initialMatchDurationMinutes={matchDurationMinutes}
+        onClose={() => setShowQuickMatchModal(false)}
+        onStartMatch={handleStartQuickMatch}
+      />}
+    </>;
   }
 
-  // 2. TEAM SELECTION SCREEN (Opens Pre-Tournament Setup Modal on Team Click)
   if (view === 'select') {
-    return (
-      <div className="h-dvh w-full overflow-y-auto touch-pan-y scrollable-view bg-zinc-950 text-white flex flex-col items-center p-4 sm:p-6 pb-12 select-none">
-        {renderPreTournamentSetupModal()}
-        <div className="max-w-4xl w-full">
-          <div className="flex items-center justify-between mb-6">
-            <div>
-              <div className="text-xs font-bold uppercase tracking-widest text-amber-400">
-                32 MİLLİ TAKIM
-              </div>
-              <h2 className="text-2xl sm:text-3xl font-black">ÜLKENİ SEÇ</h2>
-            </div>
-            <button
-              onClick={() => setView('title')}
-              className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold cursor-pointer"
-            >
-              ← Geri
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            {TEAMS_DATA.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setPendingTeamForSetup(t)}
-                className="group bg-zinc-900 hover:bg-zinc-800/90 border-2 border-zinc-800 hover:border-amber-400 rounded-2xl p-3.5 flex flex-col items-center text-center transition-all cursor-pointer shadow-lg"
-              >
-                <div
-                  className="w-14 h-14 rounded-full flex items-center justify-center font-black text-sm shadow-md mb-2.5 group-hover:scale-110 transition-transform border-4"
-                  style={{
-                    background: `linear-gradient(135deg, ${t.c} 55%, ${t.c2 || '#18181b'} 45%)`,
-                    borderColor: t.c2 || '#18181b',
-                    color: '#ffffff',
-                    textShadow: '0 1px 3px rgba(0,0,0,0.9)',
-                  }}
-                >
-                  {t.r}
-                </div>
-                <div className="inline-flex items-center justify-center gap-1.5 font-black text-sm text-white leading-tight break-words">
-                  <TeamFlag flag={t.f} className="w-5 h-3.5" />
-                  <span>{t.n}</span>
-                </div>
-                <div className="text-[11px] text-amber-400 font-bold mt-1">Güç: {t.r}</div>
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
+    return <>
+      <TeamPicker onBack={() => setView('title')} onSelect={setPendingTeamForSetup}/>
+      {renderPreTournamentSetupModal()}
+    </>;
   }
 
   // 3. TACTICS / FORMATION SCREEN
@@ -2250,7 +2042,7 @@ export function App() {
       ? '🎯 FRİKİK & HEDEF'
       : isTwoPlayerMatch
       ? '2 KİŞİLİK YEREL MAÇ'
-      : getCurrentRoundDisplayName();
+      : isExhibition ? 'Hızlı maç' : getCurrentRoundDisplayName();
 
     return (
       <div className="w-full h-dvh overflow-hidden">
@@ -2260,7 +2052,8 @@ export function App() {
           myFormation={activeFormations[myFormationIdx] || activeFormations[0]}
           oppFormation={activeFormations[oppFormationIdx] || activeFormations[0]}
           roundLabel={roundLabel}
-          isGroupStage={isTwoPlayerMatch || isFreeKickMode ? true : stageType === 'group'}
+          isGroupStage={isExhibition || isFreeKickMode || stageType === 'group'}
+          standalone={isExhibition || isFreeKickMode}
           passMode={passMode}
           showTrajectory={showTrajectory}
           difficulty={difficulty}
@@ -2269,15 +2062,7 @@ export function App() {
           isTwoPlayer={isTwoPlayerMatch}
           isFreeKickMode={isFreeKickMode}
           onMatchEnd={handleMatchEnd}
-          onForfeit={() => {
-            if (isFreeKickMode || isTwoPlayerMatch) {
-              setIsFreeKickMode(false);
-              setIsTwoPlayerMatch(false);
-              setView('title');
-            } else {
-              setView('hub');
-            }
-          }}
+          onForfeit={isExhibition || isFreeKickMode ? exitFriendly : () => setView('hub')}
           onChangeFormation={(idx) => setMyFormationIdx(idx)}
         />
       </div>
@@ -2442,6 +2227,9 @@ export function App() {
               className="px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold cursor-pointer"
             >
               Takım Değiştir
+            </button>
+            <button onClick={() => setView('title')} className="px-4 min-h-11 bg-sky-950 text-sky-100 rounded-xl text-xs font-bold cursor-pointer">
+              Ana menü
             </button>
           </div>
         </div>

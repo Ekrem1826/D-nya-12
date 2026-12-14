@@ -53,3 +53,55 @@ canvas {
   backface-visibility: hidden;
   transform: translate3d(0, 0, 0);
 }
+
+/* Keep the clock and status out of the playable surface. */
+.ff-match {background:#060f1c}
+.ff-score, .ff-dock {background:#0a182a; color:white; border-color:#223650}
+.ff-score {width:100%; flex:none; border-bottom:1px solid #294363; padding:4px 9px 0}
+.ff-score>div {max-width:740px;margin:auto}
+.ff-score button {display:flex;align-items:center;justify-content:center;min-width:42px;min-height:40px;gap:6px;border-radius:12px;
+  font-size:12px;font-weight:750;cursor:pointer;touch-action:manipulation}
+.ff-score-nav {display:flex;align-items:center;gap:6px;padding-bottom:4px}
+.ff-score-nav button:not(:first-child) {padding:0 10px;background:#192c43;color:#d6ebff}
+.ff-score-nav button:last-child {background:#ffcf5a;color:#111f32}
+.ff-score-nav .ff-formation {display:flex;flex:1;align-items:flex-start;flex-direction:column;gap:0;min-width:0;text-align:left}
+.ff-formation span,.ff-formation b {display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.ff-formation span {font-size:10px;color:#ffce62;letter-spacing:.04em;}
+.ff-scoreline {display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px;align-items:center;
+  background:#050d19;border-radius:11px;padding:0 9px;}
+.ff-scoreline div {display:flex;align-items:center;gap:6px;font-size:clamp(11px,3.1vw,15px);font-weight:750;min-height:37px;border-bottom:2px solid transparent}
+.ff-scoreline div:last-child {justify-content:flex-end}
+.ff-scoreline div[data-active=true] {border-color:#ffcf5a}
+.ff-scoreline i {display:block;width:11px;height:14px;flex-shrink:0;border-radius:3px;border:1px solid #ffffff88}
+.ff-scoreline span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ff-scoreline strong {font-size:21px; font-weight:900;line-height:1; padding:0 5px;font-variant-numeric:tabular-nums}
+.ff-scoreline small {color:#ffcf5a;}
+.ff-status {display:flex;align-items:center;gap:7px;font-size:11px;font-weight:620;line-height:1.2;color:#cfdeef}
+.ff-status span {flex:1; display:-webkit-box; -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ff-status b {white-space:nowrap;color:#ffda78;font-variant-numeric:tabular-nums}
+.ff-status b[data-urgent=true] {color:#141720;background:#ffcb65;padding:3px 5px;border-radius:5px}
+.ff-status button {min-height:35px;min-width:35px;}
+.ff-dock {border-top:1px solid #294363}
+.ff-tools button {min-height:38px;line-height:1;touch-action:manipulation;}
+.ff-tools button span.truncate {max-width:unset;}
+.ff-dock button[aria-pressed=true] {box-shadow:inset 0 0 0 1px #fff;background:#ffcf5a;color:#071426;}
+@media(max-width:500px){
+  .ff-tools>div:first-child {display:none}
+  .ff-tools>div:last-child {width:100%;display:grid; grid-template-columns:1.13fr 1.18fr .85fr 1fr}
+  .ff-tools button {justify-content:center;padding:0 2px; min-width:0;}
+  .ff-tools button[aria-pressed] span:first-child {display:none}
+  .ff-tools button span.truncate {max-width:100%}
+}
+@media(max-width:350px){
+  .ff-scoreline i, .ff-tools button svg {display:none}
+  .ff-scoreline {padding:0 6px;gap:2px}
+  .ff-tools button {font-size:9px}
+}
+@media(max-height:540px) and (orientation:landscape) {
+  .ff-score {display:grid;grid-template-columns:1.1fr 1.3fr;gap:0 10px}
+  .ff-score>div {width:100%}
+  .ff-status {grid-column:1/-1;}
+  .ff-tools>div:first-child {display:none}
+  .ff-dock>div {display:grid;grid-template-columns:1fr 1.2fr;align-items:center}
+  .ff-tools>div:last-child {flex-wrap:wrap}
+}

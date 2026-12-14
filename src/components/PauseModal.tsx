@@ -31,6 +31,7 @@ interface PauseModalProps {
   onResume: () => void;
   onRestart: () => void;
   onQuitToMenu: () => void;
+  standalone?: boolean;
   onChangeFormation?: () => void;
   onOpenTutorial?: () => void;
   onOpenSubstitutions?: () => void;
@@ -46,6 +47,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onResume,
   onRestart,
   onQuitToMenu,
+  standalone,
   onChangeFormation,
   onOpenTutorial,
   onOpenSubstitutions,
@@ -377,7 +379,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               className="py-2.5 bg-red-950/70 hover:bg-red-900/80 text-red-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 border border-red-800/60 transition-all cursor-pointer"
             >
               <Home className="w-3.5 h-3.5" />
-              Turnuva Menüsü
+              {standalone ? 'Ana menü' : 'Turnuva Menüsü'}
             </button>
           </div>
         </div>

@@ -90,9 +90,9 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
       aria-labelledby="quick-match-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 select-none touch-pan-y"
     >
-      <div className="w-full max-w-xl max-h-[92vh] bg-stone-900 border-2 border-stone-700 rounded-3xl p-4 sm:p-5 shadow-2xl text-stone-100 flex flex-col overflow-hidden">
+      <div className="w-full max-w-xl max-h-[92dvh] bg-slate-900 border-2 border-slate-700 rounded-3xl p-4 sm:p-5 shadow-2xl text-slate-100 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 mb-2.5 border-b border-stone-800 shrink-0">
+        <div className="flex items-center justify-between pb-3 mb-2.5 border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-3">
             <div
               className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
@@ -107,7 +107,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
               <h2 id="quick-match-modal-title" className="text-lg font-black text-white">
                 {isTwoPlayer ? STRINGS.modes.twoPlayerTitle : STRINGS.modes.quickMatchTitle}
               </h2>
-              <p className="text-[11px] text-stone-400">
+              <p className="text-[11px] text-slate-400">
                 {isTwoPlayer ? STRINGS.modes.twoPlayerSubtitle : STRINGS.modes.quickMatchSubtitle}
               </p>
             </div>
@@ -116,14 +116,15 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label={STRINGS.settings.close}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        <div className="min-h-0 overflow-y-auto scrollable-view pr-1 mb-2">
         {/* Selected Teams Matchup Banner */}
-        <div className="bg-stone-950/90 p-3 rounded-2xl border border-stone-800 mb-2.5 shrink-0">
+        <div className="bg-slate-950/90 p-3 rounded-2xl border border-slate-800 mb-2.5 shrink-0">
           <div className="grid grid-cols-2 gap-2.5">
             {/* Slot 1: Home / Player 1 */}
             <button
@@ -132,7 +133,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
               className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] cursor-pointer ${
                 activeSlot === 'home'
                   ? 'bg-emerald-950/60 border-emerald-500 ring-2 ring-emerald-500/40'
-                  : 'bg-stone-900/90 border-stone-800 hover:border-stone-700'
+                  : 'bg-slate-900/90 border-slate-800 hover:border-slate-700'
               }`}
             >
               <TeamFlag flag={homeTeam.f} className="w-8 h-5.5 shrink-0" />
@@ -154,7 +155,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
               className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] cursor-pointer ${
                 activeSlot === 'away'
                   ? 'bg-amber-950/60 border-amber-500 ring-2 ring-amber-500/40'
-                  : 'bg-stone-900/90 border-stone-800 hover:border-stone-700'
+                  : 'bg-slate-900/90 border-slate-800 hover:border-slate-700'
               }`}
             >
               <TeamFlag flag={awayTeam.f} className="w-8 h-5.5 shrink-0" />
@@ -174,7 +175,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             <button
               type="button"
               onClick={handleSwap}
-              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-400" />
               {STRINGS.modes.swapTeams}
@@ -182,7 +183,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             <button
               type="button"
               onClick={handleRandomize}
-              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-bold text-slate-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <Shuffle className="w-3.5 h-3.5 text-amber-400" />
               {STRINGS.modes.randomTeams}
@@ -190,9 +191,9 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
           </div>
 
           {/* Pre-Match Squad Size (5v5..8v8), Match Duration (3, 5, 7, 10 dk) & 2P Camera Behavior Selector */}
-          <div className="mt-2.5 pt-2.5 border-t border-stone-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="mt-2.5 pt-2.5 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1 flex items-center gap-1">
                 <Users className="w-3 h-3 text-emerald-400" />
                 <span>Saha Kadro Boyutu</span>
               </div>
@@ -204,8 +205,8 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     onClick={() => setTeamSize(sz)}
                     className={`py-1.5 rounded-lg text-xs font-black border transition-all cursor-pointer ${
                       teamSize === sz
-                        ? 'bg-emerald-500 text-stone-950 border-emerald-300'
-                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
                     }`}
                   >
                     {sz}v{sz}
@@ -215,7 +216,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             </div>
 
             <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1 flex items-center gap-1">
                 <Clock className="w-3 h-3 text-amber-400" />
                 <span>Maç Süresi</span>
               </div>
@@ -227,8 +228,8 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     onClick={() => setMatchDurationMinutes(mins)}
                     className={`py-1.5 rounded-lg text-xs font-black border transition-all cursor-pointer ${
                       matchDurationMinutes === mins
-                        ? 'bg-amber-400 text-stone-950 border-amber-200'
-                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                        ? 'bg-amber-400 text-slate-950 border-amber-200'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
                     }`}
                   >
                     {mins} dk
@@ -239,7 +240,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
 
             {isTwoPlayer && (
               <div className="sm:col-span-2">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1 flex items-center gap-1">
                   <Camera className="w-3 h-3 text-cyan-400" />
                   <span>Kamera Davranışı</span>
                 </div>
@@ -249,8 +250,8 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     onClick={() => setTwoPlayerCamera('fixed')}
                     className={`py-1.5 px-2 rounded-lg text-[11px] font-black border transition-all cursor-pointer ${
                       twoPlayerCamera === 'fixed'
-                        ? 'bg-cyan-400 text-stone-950 border-cyan-200'
-                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                        ? 'bg-cyan-400 text-slate-950 border-cyan-200'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
                     }`}
                   >
                     Sabit Açı
@@ -260,8 +261,8 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     onClick={() => setTwoPlayerCamera('turntable')}
                     className={`py-1.5 px-2 rounded-lg text-[11px] font-black border transition-all cursor-pointer ${
                       twoPlayerCamera === 'turntable'
-                        ? 'bg-cyan-400 text-stone-950 border-cyan-200'
-                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                        ? 'bg-cyan-400 text-slate-950 border-cyan-200'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
                     }`}
                   >
                     180° Tur Dönüşü
@@ -273,11 +274,11 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
         </div>
 
         {/* Team Picker Grid */}
-        <div className="text-xs font-bold text-stone-400 mb-1.5 px-1 shrink-0">
+        <div className="text-xs font-bold text-slate-400 mb-1.5 px-1 shrink-0">
           {activeSlot === 'home' ? STRINGS.modes.selectHomeTeam : STRINGS.modes.selectAwayTeam} Seçin:
         </div>
 
-        <div className="flex-1 overflow-y-auto scrollable-view touch-pan-y grid grid-cols-2 sm:grid-cols-4 gap-2 pr-1 mb-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pr-1 mb-3">
           {TEAMS_DATA.map((t) => {
             const isSelected =
               (activeSlot === 'home' && t.id === homeTeamId) ||
@@ -290,16 +291,18 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                 type="button"
                 onClick={() => {
                   if (activeSlot === 'home') {
+                    if (t.id === awayTeamId) setAwayTeamId(homeTeamId);
                     setHomeTeamId(t.id);
                     setActiveSlot('away');
                   } else {
+                    if (t.id === homeTeamId) setHomeTeamId(awayTeamId);
                     setAwayTeamId(t.id);
                   }
                 }}
                 className={`min-h-[50px] p-2 rounded-xl border text-left transition-all flex items-center gap-2 cursor-pointer ${
                   isSelected
                     ? 'bg-emerald-950/70 border-emerald-500 font-bold'
-                    : 'bg-stone-950/70 border-stone-800 hover:border-stone-600'
+                    : 'bg-slate-950/70 border-slate-800 hover:border-slate-600'
                 }`}
               >
                 <TeamFlag flag={t.f} className="w-6 h-4.5 shrink-0" />
@@ -314,6 +317,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
           })}
         </div>
 
+        </div>
         {/* Start CTA */}
         <button
           type="button"
@@ -331,7 +335,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
               matchDurationMinutes
             )
           }
-          className="w-full min-h-[48px] py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 font-black text-base text-white shadow-lg shadow-emerald-950/60 transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+          className="w-full shrink-0 min-h-[48px] py-3.5 rounded-2xl bg-amber-300 hover:bg-amber-200 font-black text-base text-zinc-950 shadow-lg shadow-emerald-950/60 transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer"
         >
           <Play className="w-5 h-5 fill-current" />
           {STRINGS.modes.startMatchBtn}
