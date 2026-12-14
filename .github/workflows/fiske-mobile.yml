@@ -10,13 +10,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - run: npm install --no-audit --no-fund
-      - run: node --test src/game/*.test.ts
-      - run: npm run build
-      - run: npm run lint
+      - run: npm run build:mobile
+      - name: Package and verify the Android debug APK
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          bash android/build.sh
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: Fiske-Futbol-Android
+          path: |
+            mobile/index.html
+            mobile/Fiske-Futbol-debug.apk
+      - if: always()
+        run: npm test
+      - if: always()
+        run: npm run lint

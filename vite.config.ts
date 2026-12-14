@@ -3,8 +3,14 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
   return {
+    base: './',
+    publicDir: mode === 'mobile' ? false : 'public',
+    build: mode === 'mobile' ? {
+      target: 'es2020', cssCodeSplit: false, modulePreload: false,
+      rolldownOptions: { output: { codeSplitting: false } },
+    } : {},
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
