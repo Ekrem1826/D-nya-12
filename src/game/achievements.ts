@@ -11,7 +11,11 @@ export type AchievementId =
   | 'turkey_champion'
   | 'clean_sheet_champion'
   | 'undefeated_group'
-  | 'third_place_medal';
+  | 'third_place_medal'
+  | 'win_streak_3'
+  | 'win_by_3_goals'
+  | 'penalty_qualifier'
+  | 'champion_all_difficulties';
 
 export type BestStageRank =
   | 0 // Henüz Yok
@@ -30,6 +34,10 @@ export interface CareerHistoryState {
   totalMatchesPlayed: number;
   totalWins: number;
   totalGoalsScored: number;
+  currentWinStreak?: number;
+  bestWinStreak?: number;
+  penaltiesWon?: number;
+  difficultiesWon?: number[]; // [0, 1, 2]
 }
 
 const ACHIEVEMENTS_STORAGE_KEY = 'worldcup_fiske_achievements';
@@ -41,6 +49,10 @@ const DEFAULT_CAREER_STATE: CareerHistoryState = {
   totalMatchesPlayed: 0,
   totalWins: 0,
   totalGoalsScored: 0,
+  currentWinStreak: 0,
+  bestWinStreak: 0,
+  penaltiesWon: 0,
+  difficultiesWon: [],
 };
 
 export function getBestResultLabel(rank: BestStageRank): string {
@@ -64,19 +76,66 @@ export function getBestResultLabel(rank: BestStageRank): string {
   }
 }
 
+const VALID_ACHIEVEMENT_IDS: Set<AchievementId> = new Set([
+  'first_win',
+  'score_5_goals',
+  'turkey_champion',
+  'clean_sheet_champion',
+  'undefeated_group',
+  'third_place_medal',
+  'win_streak_3',
+  'win_by_3_goals',
+  'penalty_qualifier',
+  'champion_all_difficulties',
+]);
+
+function sanitizeNonNegativeInt(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
+}
+
 export function loadCareerHistory(): CareerHistoryState {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_CAREER_STATE };
     const raw = localStorage.getItem(ACHIEVEMENTS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_CAREER_STATE };
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_CAREER_STATE };
+    }
+    const rawRank = sanitizeNonNegativeInt(parsed.bestStageRank, 0);
+    const clampedRank = Math.max(0, Math.min(7, rawRank)) as BestStageRank;
+    const unlockedIds: AchievementId[] = Array.isArray(parsed.unlockedIds)
+      ? Array.from(
+          new Set<AchievementId>(
+            parsed.unlockedIds.filter(
+              (id: unknown): id is AchievementId =>
+                typeof id === 'string' && VALID_ACHIEVEMENT_IDS.has(id as AchievementId)
+            )
+          )
+        )
+      : [];
+    const difficultiesWon: number[] = Array.isArray(parsed.difficultiesWon)
+      ? Array.from(
+          new Set<number>(
+            parsed.difficultiesWon.filter(
+              (d: unknown): d is number =>
+                typeof d === 'number' && (d === 0 || d === 1 || d === 2)
+            )
+          )
+        )
+      : [];
     return {
-      unlockedIds: Array.isArray(parsed.unlockedIds) ? parsed.unlockedIds : [],
-      totalChampionships: Number(parsed.totalChampionships) || 0,
-      bestStageRank: (Number(parsed.bestStageRank) || 0) as BestStageRank,
-      totalMatchesPlayed: Number(parsed.totalMatchesPlayed) || 0,
-      totalWins: Number(parsed.totalWins) || 0,
-      totalGoalsScored: Number(parsed.totalGoalsScored) || 0,
+      unlockedIds,
+      totalChampionships: sanitizeNonNegativeInt(parsed.totalChampionships, 0),
+      bestStageRank: clampedRank,
+      totalMatchesPlayed: sanitizeNonNegativeInt(parsed.totalMatchesPlayed, 0),
+      totalWins: sanitizeNonNegativeInt(parsed.totalWins, 0),
+      totalGoalsScored: sanitizeNonNegativeInt(parsed.totalGoalsScored, 0),
+      currentWinStreak: sanitizeNonNegativeInt(parsed.currentWinStreak, 0),
+      bestWinStreak: sanitizeNonNegativeInt(parsed.bestWinStreak, 0),
+      penaltiesWon: sanitizeNonNegativeInt(parsed.penaltiesWon, 0),
+      difficultiesWon,
     };
   } catch {
     return { ...DEFAULT_CAREER_STATE };
@@ -108,12 +167,31 @@ export function evaluateMatchAchievements(
     isThirdPlaceWinner?: boolean;
     undefeatedGroupComplete?: boolean;
     stageRankReached?: BestStageRank;
+    wonByPenalties?: boolean;
+    difficulty?: number;
   }
 ): CareerHistoryState {
   const unlockedSet = new Set<AchievementId>(current.unlockedIds);
 
+  const nextWinStreak = params.won ? (current.currentWinStreak ?? 0) + 1 : 0;
+  const nextBestWinStreak = Math.max(current.bestWinStreak ?? 0, nextWinStreak);
+  const nextPenaltiesWon = (current.penaltiesWon ?? 0) + (params.won && params.wonByPenalties ? 1 : 0);
+  const diffsSet = new Set<number>(current.difficultiesWon ?? []);
+
   if (params.won) {
     unlockedSet.add('first_win');
+  }
+
+  if (nextWinStreak >= 3) {
+    unlockedSet.add('win_streak_3');
+  }
+
+  if (params.won && params.goalsScored - params.goalsConceded >= 3) {
+    unlockedSet.add('win_by_3_goals');
+  }
+
+  if (params.won && params.wonByPenalties) {
+    unlockedSet.add('penalty_qualifier');
   }
 
   if (params.goalsScored >= 5 || (params.tournamentGoalsScored ?? 0) >= 5) {
@@ -129,11 +207,20 @@ export function evaluateMatchAchievements(
   }
 
   if (params.isChampion) {
+    if (typeof params.difficulty === 'number') {
+      diffsSet.add(params.difficulty);
+    }
+    if (diffsSet.has(0) && diffsSet.has(1) && diffsSet.has(2)) {
+      unlockedSet.add('champion_all_difficulties');
+    }
     if (params.userTeamId === 16) {
       // Türkiye (id: 16)
       unlockedSet.add('turkey_champion');
     }
-    if ((params.tournamentGoalsConceded ?? 0) === 0) {
+    if (
+      typeof params.tournamentGoalsConceded === 'number' &&
+      params.tournamentGoalsConceded === 0
+    ) {
       unlockedSet.add('clean_sheet_champion');
     }
   }
@@ -152,7 +239,60 @@ export function evaluateMatchAchievements(
     totalMatchesPlayed: current.totalMatchesPlayed + 1,
     totalWins: current.totalWins + (params.won ? 1 : 0),
     totalGoalsScored: current.totalGoalsScored + Math.max(0, params.goalsScored),
+    currentWinStreak: nextWinStreak,
+    bestWinStreak: nextBestWinStreak,
+    penaltiesWon: nextPenaltiesWon,
+    difficultiesWon: Array.from(diffsSet),
   };
 
   return saveCareerHistory(updated);
 }
+
+export function getBallCosmeticUnlockStatus(
+  career: CareerHistoryState,
+  style: 'classic' | 'gold' | 'neon'
+): { unlocked: boolean; requirementText: string } {
+  const unlockedSet = new Set(career.unlockedIds);
+  if (style === 'classic') {
+    return { unlocked: true, requirementText: 'Her zaman açık' };
+  }
+  if (style === 'gold') {
+    const unlocked = career.totalChampionships >= 1 || unlockedSet.has('score_5_goals');
+    return {
+      unlocked,
+      requirementText: 'Şart: 1 Şampiyonluk veya "5+ Gol At" başarımı',
+    };
+  }
+  // neon
+  const unlocked = unlockedSet.has('win_streak_3') || unlockedSet.has('win_by_3_goals');
+  return {
+    unlocked,
+    requirementText: 'Şart: "3 Maçlık Seri" veya "3+ Farklı Galibiyet"',
+  };
+}
+
+export function getRingCosmeticUnlockStatus(
+  career: CareerHistoryState,
+  style: 'classic' | 'flame' | 'emerald'
+): { unlocked: boolean; requirementText: string } {
+  const unlockedSet = new Set(career.unlockedIds);
+  if (style === 'classic') {
+    return { unlocked: true, requirementText: 'Her zaman açık' };
+  }
+  if (style === 'flame') {
+    const unlocked =
+      unlockedSet.has('penalty_qualifier') || unlockedSet.has('undefeated_group');
+    return {
+      unlocked,
+      requirementText: 'Şart: "Penaltılarla Tur Atla" veya "Namağlup Grup Lideri"',
+    };
+  }
+  // emerald
+  const unlocked =
+    unlockedSet.has('turkey_champion') || unlockedSet.has('clean_sheet_champion');
+  return {
+    unlocked,
+    requirementText: 'Şart: "Türkiye ile Kupa Kaldır" veya "Gol Yemeden Şampiyon"',
+  };
+}
+

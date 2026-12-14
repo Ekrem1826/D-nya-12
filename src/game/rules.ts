@@ -16,8 +16,14 @@ import {
   PITCH_TOP,
   PITCH_RIGHT,
   PITCH_BOTTOM,
+  PITCH_WIDTH,
+  PITCH_HEIGHT,
   GOAL_LEFT,
   GOAL_RIGHT,
+  PENALTY_BOX_LEFT,
+  PENALTY_BOX_RIGHT,
+  TOP_PENALTY_BOX_BOTTOM,
+  BOTTOM_PENALTY_BOX_TOP,
   CENTER_X,
   CENTER_Y,
   PHYSICS_DT,
@@ -36,30 +42,59 @@ import {
   POST_RADIUS,
   MIN_VELOCITY_THRESHOLD,
   MIN_VELOCITY_SQ,
+  ActiveAbilityId,
+  getRolesForTeamSize,
+  getFormationsForTeamSize,
 } from './constants.ts';
+
+export type PlayerAnimState =
+  | 'idle'
+  | 'run'
+  | 'kick'
+  | 'pass'
+  | 'tackle'
+  | 'stumble'
+  | 'dive_left'
+  | 'dive_right'
+  | 'save'
+  | 'celebrate'
+  | 'sad';
 
 export interface Disk {
   x: number;
   y: number;
   vx: number;
   vy: number;
+  z?: number; // 3D vertical height above turf (px)
+  vz?: number; // 3D vertical velocity (px/s)
+  spin?: number; // 3D curve / Magnus spin
   r: number;
   m: number;
   k: number; // friction drag coefficient
   f: number; // Math.exp(-k * DT)
   ball?: boolean;
-  roleId?: number; // 1..7
+  roleId?: number; // 1..8
   teamIndex?: number; // 0: User, 1: Bot
-  playerIndex?: number; // 0..6
+  playerIndex?: number; // 0..(teamSize-1)
+  animState?: PlayerAnimState;
+  animTimer?: number;
+  facingAngle?: number;
+  safeX?: number;
+  safeY?: number;
 }
 
-export const BALL_INDEX = PLAYERS_PER_TEAM * 2; // 14
+export const BALL_INDEX = PLAYERS_PER_TEAM * 2; // 16 (for default 8v8; always use disks.length - 1 dynamically)
+
+export function getTeamSizeFromDisks(disks: Disk[]): number {
+  if (!disks || disks.length < 3) return PLAYERS_PER_TEAM;
+  return Math.max(1, Math.floor((disks.length - 1) / 2));
+}
 
 export type ShotActionType = 'pass' | 'shot' | 'clearance' | 'interception';
 
 export interface ShotTrackingContext {
   shotTeam: number; // 0 or 1
-  shooterPlayerId: number; // 0..6
+  shooterPlayerId: number; // 0..(teamSize-1)
   shotType: ShotActionType;
   shooterWasInInteractionRadius: boolean;
   shooterTouchedBall: boolean;
@@ -69,10 +104,10 @@ export interface ShotTrackingContext {
   ballStartY: number;
   aimDirX: number;
   aimDirY: number;
-  endlineHit: boolean;
-  sidelineHit: boolean;
   extraShotAlreadyGranted: boolean;
   passDisabled?: boolean;
+  activeAbility?: ActiveAbilityId | null;
+  isPenaltyMode?: boolean;
 }
 
 /**
@@ -94,6 +129,9 @@ export function createDisk(
     y,
     vx: 0,
     vy: 0,
+    z: 0,
+    vz: 0,
+    spin: 0,
     r,
     m,
     k,
@@ -102,36 +140,352 @@ export function createDisk(
     roleId,
     teamIndex,
     playerIndex,
+    animState: 'idle',
+    animTimer: 0,
+    facingAngle: teamIndex === 1 ? Math.PI * 0.5 : -Math.PI * 0.5,
   };
 }
 
 /**
- * Resets the 15 disks on the field:
- * Disks 0..6: User's 7 players (bottom half with formationA)
- * Disks 7..13: Bot's 7 players (top half with formationB)
- * Disk 14: Ball (center)
- *
- * Executes an iterative relaxation solver so that NO players ever spawn overlapping,
- * and all players maintain a safe clearance from the center ball and boundaries.
+ * Checks whether a given point (with optional radius) overlaps the Top or Bottom penalty box.
+ */
+export function isPointInPenaltyBox(
+  x: number,
+  y: number,
+  radius = 0
+): { inTopBox: boolean; inBottomBox: boolean } {
+  const inHorizontalSpan =
+    x + radius > PENALTY_BOX_LEFT && x - radius < PENALTY_BOX_RIGHT;
+  const inTopBox =
+    inHorizontalSpan &&
+    y + radius > PITCH_TOP &&
+    y - radius < TOP_PENALTY_BOX_BOTTOM;
+  const inBottomBox =
+    inHorizontalSpan &&
+    y + radius > BOTTOM_PENALTY_BOX_TOP &&
+    y - radius < PITCH_BOTTOM;
+  return { inTopBox, inBottomBox };
+}
+
+/**
+ * Checks whether a goalkeeper disk is currently inside their own penalty box.
+ */
+export function isKeeperInOwnPenaltyBox(gk: Disk): boolean {
+  if (!gk || gk.ball) return false;
+  const box = isPointInPenaltyBox(gk.x, gk.y, 0);
+  return gk.teamIndex === 1 ? box.inTopBox : box.inBottomBox;
+}
+
+/**
+ * Pushes an outfield player disk outside both penalty boxes with at least (d.r + 4) clearance.
+ * Goalkeepers (roleId === 1) and the ball are exempt.
+ */
+export function pushOutfieldDiskOutsidePenaltyBox(d: Disk): void {
+  if (!d || d.ball || d.roleId === 1) return;
+  const margin = d.r + 4;
+  const box = isPointInPenaltyBox(d.x, d.y, margin);
+  if (box.inTopBox) {
+    const targetFrontY = TOP_PENALTY_BOX_BOTTOM + margin;
+    const targetLeftX = PENALTY_BOX_LEFT - margin;
+    const targetRightX = PENALTY_BOX_RIGHT + margin;
+    const distFront = Math.abs(targetFrontY - d.y);
+    const distLeft =
+      targetLeftX >= PITCH_LEFT + d.r + 2 ? Math.abs(d.x - targetLeftX) : Infinity;
+    const distRight =
+      targetRightX <= PITCH_RIGHT - d.r - 2 ? Math.abs(targetRightX - d.x) : Infinity;
+
+    if (distLeft < distFront && distLeft <= distRight) {
+      d.x = targetLeftX;
+    } else if (distRight < distFront && distRight < distLeft) {
+      d.x = targetRightX;
+    } else {
+      d.y = targetFrontY;
+    }
+  } else if (box.inBottomBox) {
+    const targetFrontY = BOTTOM_PENALTY_BOX_TOP - margin;
+    const targetLeftX = PENALTY_BOX_LEFT - margin;
+    const targetRightX = PENALTY_BOX_RIGHT + margin;
+    const distFront = Math.abs(d.y - targetFrontY);
+    const distLeft =
+      targetLeftX >= PITCH_LEFT + d.r + 2 ? Math.abs(d.x - targetLeftX) : Infinity;
+    const distRight =
+      targetRightX <= PITCH_RIGHT - d.r - 2 ? Math.abs(targetRightX - d.x) : Infinity;
+
+    if (distLeft < distFront && distLeft <= distRight) {
+      d.x = targetLeftX;
+    } else if (distRight < distFront && distRight < distLeft) {
+      d.x = targetRightX;
+    } else {
+      d.y = targetFrontY;
+    }
+  }
+  d.x = Math.max(PITCH_LEFT + d.r + 2, Math.min(PITCH_RIGHT - d.r - 2, d.x));
+  d.y = Math.max(PITCH_TOP + d.r + 2, Math.min(PITCH_BOTTOM - d.r - 2, d.y));
+}
+
+/**
+ * Saves the pre-shot safe positions (safeX, safeY) of all outfield players currently outside both penalty boxes.
+ */
+export function saveOutfieldSafePositions(disks: Disk[]): void {
+  for (let i = 0; i < disks.length; i++) {
+    const d = disks[i];
+    if (!d || d.ball || d.roleId === 1) continue;
+    const box = isPointInPenaltyBox(d.x, d.y, d.r * 0.45);
+    if (!box.inTopBox && !box.inBottomBox) {
+      d.safeX = d.x;
+      d.safeY = d.y;
+    } else if (d.safeX === undefined || d.safeY === undefined) {
+      const clone = { ...d };
+      pushOutfieldDiskOutsidePenaltyBox(clone);
+      d.safeX = clone.x;
+      d.safeY = clone.y;
+    }
+  }
+}
+
+export interface PenaltyBoxViolatorMove {
+  diskIndex: number;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+}
+
+/**
+ * Detects any outfield players (roleId !== 1) that stopped inside either penalty box
+ * and computes a non-overlapping return position (toX, toY) outside both penalty boxes.
+ */
+export function collectPenaltyBoxViolators(disks: Disk[]): PenaltyBoxViolatorMove[] {
+  const violators: number[] = [];
+  const violatorSet = new Set<number>();
+
+  for (let i = 0; i < disks.length; i++) {
+    const d = disks[i];
+    if (!d || d.ball || d.roleId === 1) continue;
+    const box = isPointInPenaltyBox(d.x, d.y, d.r * 0.45);
+    if (box.inTopBox || box.inBottomBox) {
+      violators.push(i);
+      violatorSet.add(i);
+    }
+  }
+
+  if (violators.length === 0) return [];
+
+  const assignedTargets: { x: number; y: number; r: number }[] = [];
+  const moves: PenaltyBoxViolatorMove[] = [];
+
+  const isSpotValid = (candX: number, candY: number, radius: number): boolean => {
+    if (
+      candX < PITCH_LEFT + radius + 2 ||
+      candX > PITCH_RIGHT - radius - 2 ||
+      candY < PITCH_TOP + radius + 2 ||
+      candY > PITCH_BOTTOM - radius - 2
+    ) {
+      return false;
+    }
+    const box = isPointInPenaltyBox(candX, candY, radius + 3);
+    if (box.inTopBox || box.inBottomBox) return false;
+
+    for (let j = 0; j < disks.length; j++) {
+      if (violatorSet.has(j)) continue;
+      const other = disks[j];
+      if (!other) continue;
+      const minDist = radius + other.r + 4;
+      if (Math.hypot(candX - other.x, candY - other.y) < minDist) {
+        return false;
+      }
+    }
+
+    for (const prev of assignedTargets) {
+      const minDist = radius + prev.r + 4;
+      if (Math.hypot(candX - prev.x, candY - prev.y) < minDist) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  for (const diskIndex of violators) {
+    const d = disks[diskIndex];
+    const baseClone: Disk = {
+      ...d,
+      x: d.safeX ?? d.x,
+      y: d.safeY ?? d.y,
+    };
+    pushOutfieldDiskOutsidePenaltyBox(baseClone);
+
+    let toX = baseClone.x;
+    let toY = baseClone.y;
+
+    if (!isSpotValid(toX, toY, d.r)) {
+      let found = false;
+      for (let ring = 1; ring <= 14 && !found; ring++) {
+        const rad = ring * 14;
+        for (let step = 0; step < 16; step++) {
+          const ang = (step / 16) * Math.PI * 2;
+          const cx = baseClone.x + Math.cos(ang) * rad;
+          const cy = baseClone.y + Math.sin(ang) * rad;
+          if (isSpotValid(cx, cy, d.r)) {
+            toX = cx;
+            toY = cy;
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+
+    assignedTargets.push({ x: toX, y: toY, r: d.r });
+    moves.push({
+      diskIndex,
+      fromX: d.x,
+      fromY: d.y,
+      toX,
+      toY,
+    });
+  }
+
+  return moves;
+}
+
+/**
+ * Kept as a no-op returning false for backward compatibility.
+ */
+export function enforcePenaltyBoxConstraints(_disk: Disk): boolean {
+  return false;
+}
+
+/**
+ * Positions disks on the 3D pitch for a live 3D physics penalty kick toward the top goal.
+ * Places the ball on the penalty spot, the shooter behind the ball, the defending goalkeeper
+ * on the top goal line, and lines up all other players near midfield out of the way.
+ */
+export function setupPenaltyKickDisks(
+  disks: Disk[],
+  shooterTeam: number,
+  preferredShooterPlayerIndex?: number
+): { shooterDiskIdx: number; keeperDiskIdx: number } {
+  const teamSize = getTeamSizeFromDisks(disks);
+  const shooterTeamOffset = shooterTeam === 1 ? teamSize : 0;
+  const defenderTeamOffset = shooterTeam === 1 ? 0 : teamSize;
+
+  // Pick striker (last index) or preferred shooter
+  const shooterPlayerIdx =
+    preferredShooterPlayerIndex !== undefined &&
+    preferredShooterPlayerIndex > 0 &&
+    preferredShooterPlayerIndex < teamSize
+      ? preferredShooterPlayerIndex
+      : teamSize - 1;
+  const shooterDiskIdx = shooterTeamOffset + shooterPlayerIdx;
+  const keeperDiskIdx = defenderTeamOffset; // playerIndex 0 is always Goalkeeper
+
+  // Park all non-participating players neatly along the halfway line
+  let parkSlot = 0;
+  for (let i = 0; i < teamSize * 2; i++) {
+    const d = disks[i];
+    if (!d || d.ball) continue;
+    d.vx = 0;
+    d.vy = 0;
+    d.z = 0;
+    d.vz = 0;
+    d.spin = 0;
+    d.animState = 'idle';
+    d.animTimer = 0;
+
+    if (i === shooterDiskIdx || i === keeperDiskIdx) continue;
+
+    const col = parkSlot % 7;
+    const row = Math.floor(parkSlot / 7);
+    d.x = PITCH_LEFT + 55 + col * 48;
+    d.y = CENTER_Y + 65 + row * 46;
+    d.facingAngle = -Math.PI * 0.5;
+    parkSlot++;
+  }
+
+  // Place defending goalkeeper on the top goal line
+  const keeper = disks[keeperDiskIdx];
+  if (keeper) {
+    keeper.x = CENTER_X;
+    keeper.y = PITCH_TOP + 24;
+    keeper.vx = 0;
+    keeper.vy = 0;
+    keeper.facingAngle = Math.PI * 0.5;
+    keeper.animState = 'idle';
+    keeper.animTimer = 0;
+  }
+
+  // Place shooter behind the penalty spot facing the top goal
+  const shooter = disks[shooterDiskIdx];
+  if (shooter) {
+    shooter.x = CENTER_X;
+    shooter.y = PITCH_TOP + 154;
+    shooter.vx = 0;
+    shooter.vy = 0;
+    shooter.facingAngle = -Math.PI * 0.5;
+    shooter.animState = 'idle';
+    shooter.animTimer = 0;
+  }
+
+  // Place ball on the top penalty spot
+  const ball = disks[disks.length - 1];
+  if (ball) {
+    ball.x = CENTER_X;
+    ball.y = PITCH_TOP + 96;
+    ball.vx = 0;
+    ball.vy = 0;
+    ball.z = 0;
+    ball.vz = 0;
+    ball.spin = 0;
+  }
+
+  return { shooterDiskIdx, keeperDiskIdx };
+}
+
+/**
+ * Resets the disks on the field for 5, 6, 7, or 8 players per team:
+ * Disks 0..(N-1): User's N players (bottom half with formationA)
+ * Disks N..(2N-1): Bot's N players (top half with formationB)
+ * Disk 2N: Ball (center)
  */
 export function resetDisks(
-  formationA: [number, number][] = FORMATIONS[0].positions,
-  formationB: [number, number][] = FORMATIONS[0].positions
+  formationA?: [number, number][],
+  formationB?: [number, number][],
+  playersPerTeam?: number
 ): Disk[] {
+  const inferredSize =
+    playersPerTeam ??
+    (formationA && formationA.length >= 5 && formationA.length <= 8
+      ? formationA.length
+      : PLAYERS_PER_TEAM);
+  const teamSize = Math.max(5, Math.min(8, Math.round(inferredSize)));
+  const activeRoles = getRolesForTeamSize(teamSize);
+  const defaultFormations = getFormationsForTeamSize(teamSize);
+  const posA =
+    formationA && formationA.length === teamSize
+      ? formationA
+      : formationA && formationA.length > teamSize
+      ? getFormationsForTeamSize(teamSize)[0].positions
+      : defaultFormations[0].positions;
+  const posB =
+    formationB && formationB.length === teamSize
+      ? formationB
+      : formationB && formationB.length > teamSize
+      ? getFormationsForTeamSize(teamSize)[0].positions
+      : defaultFormations[0].positions;
+
   const disks: Disk[] = [];
   const ballRadius = BALL_RADIUS;
 
-  // 1. Initial placement from formation coordinates
-  // Team 0 (User - bottom half)
-  formationA.forEach((p, idx) => {
-    const role = ROLES[idx] || ROLES[ROLES.length - 1];
+  posA.forEach((p, idx) => {
+    const role = activeRoles[idx] || activeRoles[activeRoles.length - 1];
     disks.push(
       createDisk(
         PITCH_LEFT + p[0],
         PITCH_TOP + p[1],
         role.radius,
         role.mass,
-        2.50, // heavier ground friction for player disks
+        2.50,
         false,
         role.id,
         0,
@@ -140,13 +494,12 @@ export function resetDisks(
     );
   });
 
-  // Team 1 (Bot - top half, mirrored)
-  formationB.forEach((p, idx) => {
-    const role = ROLES[idx] || ROLES[ROLES.length - 1];
+  posB.forEach((p, idx) => {
+    const role = activeRoles[idx] || activeRoles[activeRoles.length - 1];
     disks.push(
       createDisk(
         PITCH_LEFT + p[0],
-        PITCH_TOP + 680 - p[1],
+        PITCH_TOP + PITCH_HEIGHT - p[1],
         role.radius,
         role.mass,
         2.50,
@@ -158,14 +511,11 @@ export function resetDisks(
     );
   });
 
-  // Disk 16: Ball (Exact center of pitch, balanced mass & friction)
-  disks.push(createDisk(CENTER_X, CENTER_Y, ballRadius, 0.56, 1.68, true));
+  // Lighter ball (m = 0.40) and smoother turf friction (k = 1.12) for fast, fluid play
+  disks.push(createDisk(CENTER_X, CENTER_Y, ballRadius, 0.40, 1.12, true));
 
-  // 2. Iterative spawn separation (24 relaxation passes)
-  // Ensures 0 initial overlap between any two players, ball clearance, and pitch containment
-  const totalPlayers = PLAYERS_PER_TEAM * 2;
+  const totalPlayers = teamSize * 2;
   for (let iter = 0; iter < 24; iter++) {
-    // A) Separate player pairs
     for (let i = 0; i < totalPlayers; i++) {
       for (let j = i + 1; j < totalPlayers; j++) {
         const p1 = disks[i];
@@ -173,7 +523,7 @@ export function resetDisks(
         let dx = p2.x - p1.x;
         let dy = p2.y - p1.y;
         let dist = Math.hypot(dx, dy);
-        const minDist = p1.r + p2.r + 3; // 3px safety margin
+        const minDist = p1.r + p2.r + 3;
 
         if (dist < minDist) {
           if (dist < 0.001) {
@@ -192,13 +542,12 @@ export function resetDisks(
       }
     }
 
-    // B) Clearance around center ball
     for (let i = 0; i < totalPlayers; i++) {
       const p = disks[i];
       let dx = p.x - CENTER_X;
       let dy = p.y - CENTER_Y;
       let dist = Math.hypot(dx, dy);
-      const minBallClearance = p.r + ballRadius + 16; // safe distance from center circle
+      const minBallClearance = p.r + ballRadius + 16;
 
       if (dist < minBallClearance) {
         if (dist < 0.001) {
@@ -210,18 +559,39 @@ export function resetDisks(
         p.y = CENTER_Y + pushDirY * minBallClearance;
       }
 
-      // C) Pitch boundary containment
       p.x = Math.max(PITCH_LEFT + p.r + 2, Math.min(PITCH_RIGHT - p.r - 2, p.x));
       p.y = Math.max(PITCH_TOP + p.r + 2, Math.min(PITCH_BOTTOM - p.r - 2, p.y));
+      if (p.roleId === 1) {
+        p.x = CENTER_X;
+        p.y = p.teamIndex === 1 ? PITCH_TOP + 26 : PITCH_BOTTOM - 26;
+      } else {
+        pushOutfieldDiskOutsidePenaltyBox(p);
+      }
     }
   }
 
-  // Ensure ball is at exact center
+  for (let i = 0; i < totalPlayers; i++) {
+    const p = disks[i];
+    if (p.roleId === 1) {
+      p.x = CENTER_X;
+      p.y = p.teamIndex === 1 ? PITCH_TOP + 26 : PITCH_BOTTOM - 26;
+      p.safeX = p.x;
+      p.safeY = p.y;
+    } else {
+      pushOutfieldDiskOutsidePenaltyBox(p);
+      p.safeX = p.x;
+      p.safeY = p.y;
+    }
+  }
+
   const ball = disks[disks.length - 1];
   ball.x = CENTER_X;
   ball.y = CENTER_Y;
   ball.vx = 0;
   ball.vy = 0;
+  ball.z = 0;
+  ball.vz = 0;
+  ball.spin = 0;
 
   return disks;
 }
@@ -233,11 +603,9 @@ export interface StepResult {
   ballContactTeam: number | null;
   ballContactPlayerIndex: number | null;
   postHit: boolean;
-  endlineOut: boolean;
-  sidelineHit: boolean;
+  keeperSave?: boolean;
 }
 
-// 4 Goal posts (X, Y)
 const GOAL_POSTS: [number, number][] = [
   [GOAL_LEFT, PITCH_TOP],
   [GOAL_RIGHT, PITCH_TOP],
@@ -245,12 +613,11 @@ const GOAL_POSTS: [number, number][] = [
   [GOAL_RIGHT, PITCH_BOTTOM],
 ];
 
-/**
- * 2D multi-body physics step with circle-circle rigid body collision,
- * position separation by inverse mass, momentum-conserving elastic impulses,
- * multi-iteration solver (8 iterations) to eliminate clipping/tunneling,
- * damping/friction, teammate first-touch ball trapping, and post/boundary constraints.
- */
+// Ball loses 25% of its speed (retains 75%) on each wall/post/crossbar bounce (within 20-30% range)
+export const WALL_BOUNCE_RETENTION = 0.75;
+// Footballers retain 82% of their speed and reflect optically (angle of incidence === angle of reflection) off sidelines & goal-lines
+export const PLAYER_WALL_BOUNCE_RETENTION = 0.82;
+
 export function physicsStep(
   disks: Disk[],
   dt = PHYSICS_DT,
@@ -262,23 +629,69 @@ export function physicsStep(
   let ballContactTeam: number | null = null;
   let ballContactPlayerIndex: number | null = null;
   let postHit = false;
-  let endlineOut = false;
-  let sidelineHit = false;
+  let keeperSave = false;
+  let ballWallOrPostBounced = false;
 
   const ball = disks[disks.length - 1];
 
-  // 1. Position Integration & Natural Deceleration (Damping / Friction)
   for (let i = 0; i < disks.length; i++) {
     const o = disks[i];
+
+    if (!o.ball) {
+      if (o.animTimer && o.animTimer > 0) {
+        o.animTimer = Math.max(0, o.animTimer - dt);
+        if (o.animTimer === 0 && o.animState !== 'celebrate' && o.animState !== 'sad') {
+          o.animState = 'idle';
+        }
+      }
+      const pSpd = Math.hypot(o.vx, o.vy);
+      if (pSpd > 12) {
+        o.facingAngle = Math.atan2(o.vy, o.vx);
+        if (!o.animTimer || o.animTimer <= 0) {
+          o.animState = 'run';
+        }
+      } else if (o.animState === 'run') {
+        o.animState = 'idle';
+      }
+    } else {
+      if ((o.z ?? 0) > 0 || (o.vz ?? 0) !== 0) {
+        o.z = (o.z ?? 0) + (o.vz ?? 0) * dt;
+        o.vz = (o.vz ?? 0) - 920 * dt;
+        if (o.z <= 0) {
+          o.z = 0;
+          if ((o.vz ?? 0) < -42) {
+            o.vz = -(o.vz ?? 0) * 0.56;
+          } else {
+            o.vz = 0;
+          }
+        }
+      }
+      // Magnus effect: curve ball flight path proportional to ball.spin
+      if (o.spin && Math.abs(o.spin) > 0.04) {
+        const bSpd = Math.hypot(o.vx, o.vy);
+        if (bSpd > 38) {
+          const perpX = -o.vy / bSpd;
+          const perpY = o.vx / bSpd;
+          const curveAccel = o.spin * 34 * dt;
+          o.vx += perpX * curveAccel;
+          o.vy += perpY * curveAccel;
+          const newSpd = Math.hypot(o.vx, o.vy) || 1;
+          o.vx = (o.vx / newSpd) * bSpd;
+          o.vy = (o.vy / newSpd) * bSpd;
+        }
+        o.spin *= Math.exp(-1.85 * dt);
+        if (Math.abs(o.spin) < 0.04) o.spin = 0;
+      }
+    }
+
     if (o.vx === 0 && o.vy === 0) continue;
 
     o.x += o.vx * dt;
     o.y += o.vy * dt;
 
-    // Time-independent exponential friction decay
     const f = dt === PHYSICS_DT ? o.f : Math.exp(-o.k * dt);
     const sp = Math.hypot(o.vx, o.vy);
-    const minSpeedLoss = o.ball ? 19 : 45;
+    const minSpeedLoss = o.ball ? 11 : 45;
     const ns = Math.max(0, sp * f - minSpeedLoss * dt);
 
     if (ns < MIN_VELOCITY_THRESHOLD) {
@@ -295,12 +708,11 @@ export function physicsStep(
     }
   }
 
-  // 2. Multi-iteration constraint and collision solver (8 iterations per step)
+  const isPenaltyMode = Boolean(shotContext?.isPenaltyMode);
+
   const SOLVER_ITERATIONS = 8;
 
   for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
-    // 0) Anti-Pinch / Anti-Wedge Resolver on iteration 0:
-    // If the ball is wedged/sandwiched between 2+ players, push the players apart and pop the ball out
     if (iter === 0 && ball) {
       const pinchingPlayers: { disk: Disk; dist: number }[] = [];
       for (let i = 0; i < disks.length - 1; i++) {
@@ -333,7 +745,6 @@ export function physicsStep(
           p2.x = Math.max(PITCH_LEFT + p2.r, Math.min(PITCH_RIGHT - p2.r, p2.x + ux * push));
           p2.y = Math.max(PITCH_TOP + p2.r, Math.min(PITCH_BOTTOM - p2.r, p2.y + uy * push));
 
-          // Escape normal pointing towards pitch center
           let escX = -uy;
           let escY = ux;
           if (escX * (CENTER_X - ball.x) + escY * (CENTER_Y - ball.y) < 0) {
@@ -350,7 +761,6 @@ export function physicsStep(
       }
     }
 
-    // A) Circle-to-Circle Collision between ALL pairs (players and ball)
     for (let i = 0; i < disks.length; i++) {
       for (let j = i + 1; j < disks.length; j++) {
         const a = disks[i];
@@ -373,12 +783,11 @@ export function physicsStep(
           const ny = dy / d;
           const overlap = rr - d;
 
-          // Inverse mass based separation
           const imA = 1 / a.m;
           const imB = 1 / b.m;
           const imSum = imA + imB;
+          if (imSum <= 0) continue;
 
-          // Position projection separation (proportional to inverse mass)
           const sepA = (overlap * imA) / imSum;
           const sepB = (overlap * imB) / imSum;
 
@@ -387,7 +796,6 @@ export function physicsStep(
           b.x += nx * sepB;
           b.y += ny * sepB;
 
-          // Momentum-conserving elastic impulse along normal
           const isBallCollision = Boolean(a.ball || b.ball);
           const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
           if (vn < 0 || isBallCollision) {
@@ -395,11 +803,10 @@ export function physicsStep(
               highestImpulse = Math.max(highestImpulse, -vn);
             }
 
-            let eRest = isBallCollision ? 0.84 : 0.60;
+            let eRest = isBallCollision ? 0.88 : 0.60;
             let isTeammatePassTrap = false;
             let wasFirstShooterStrike = false;
 
-            // Role-based dynamics & Teammate Pass Trap when colliding with ball
             if (isBallCollision) {
               const playerDisk = a.ball ? b : a;
               if (playerDisk && playerDisk.roleId) {
@@ -427,13 +834,11 @@ export function physicsStep(
                   }
                 }
 
-                // Check if this is a teammate receiving ANY ball kicked by the active shooter
-                // (Only skip trapping if the teammate is inside the opponent's goal mouth and the ball is flying into the net)
                 const isGoalLineTapIn =
-                  ball.x > GOAL_LEFT - 8 &&
-                  ball.x < GOAL_RIGHT + 8 &&
-                  ((shotContext?.shotTeam === 0 && playerDisk.y < PITCH_TOP + 45 && ball.vy < -100) ||
-                    (shotContext?.shotTeam === 1 && playerDisk.y > PITCH_BOTTOM - 45 && ball.vy > 100));
+                  ball.x > GOAL_LEFT - 14 &&
+                  ball.x < GOAL_RIGHT + 14 &&
+                  ((shotContext?.shotTeam === 0 && playerDisk.y < PITCH_TOP + 85 && ball.vy < -95) ||
+                    (shotContext?.shotTeam === 1 && playerDisk.y > PITCH_BOTTOM - 85 && ball.vy > 95));
 
                 const passDistFromStart = shotContext
                   ? Math.hypot(
@@ -442,11 +847,18 @@ export function physicsStep(
                     )
                   : 0;
 
+                // Magnet-Trap Rule: ONLY activate teammate pass magnet-trap when the move is an intentional pass
+                // (shotType === 'pass' or activeAbility === 'curved_pass'). Normal shots hit teammates with elastic bounce!
+                const isIntentionalPassMove =
+                  shotContext?.shotType === 'pass' ||
+                  shotContext?.activeAbility === 'curved_pass';
+
                 if (
                   shotContext &&
+                  isIntentionalPassMove &&
                   !shotContext.passDisabled &&
                   !shotContext.extraShotAlreadyGranted &&
-                  !isGoalLineTapIn &&
+                  (!isGoalLineTapIn || shotContext.shotType === 'pass') &&
                   passDistFromStart <= PASS_MAX_DISTANCE &&
                   playerDisk.teamIndex === shotContext.shotTeam &&
                   playerDisk.playerIndex !== shotContext.shooterPlayerId &&
@@ -454,26 +866,29 @@ export function physicsStep(
                   shotContext.lastTouchTeam === shotContext.shotTeam
                 ) {
                   isTeammatePassTrap = true;
-                  eRest = 0.0; // First-touch trap so the ball stays right at teammate's feet!
+                  eRest = 0.0;
                 } else {
                   const pRole = ROLES.find((r) => r.id === playerDisk.roleId);
-                  if (pRole?.clearanceBonus) {
+                  if (playerDisk.roleId === 1) {
+                    // Standard physical bounce for goalkeeper (~0.85, no artificial clearance bonus)
+                    eRest = 0.85;
+                  } else if (pRole?.clearanceBonus) {
                     const isNearOwnGoal =
                       playerDisk.teamIndex === 0
-                        ? playerDisk.y > 610
-                        : playerDisk.y < 210;
+                        ? playerDisk.y > PITCH_BOTTOM - 150
+                        : playerDisk.y < PITCH_TOP + 150;
                     eRest = isNearOwnGoal ? 1.18 : 1.02;
                   } else if (pRole?.blockBonus) {
                     eRest = 0.98;
                   } else if (pRole?.controlBonus) {
-                    eRest = 0.78;
+                    eRest = 0.80;
                   } else if (pRole?.finishingBonus) {
                     const inOffensiveHalf =
                       playerDisk.teamIndex === 0
                         ? playerDisk.y < CENTER_Y
                         : playerDisk.y > CENTER_Y;
                     if (inOffensiveHalf) {
-                      eRest = 1.10;
+                      eRest = 1.12;
                     }
                   }
                 }
@@ -481,61 +896,115 @@ export function physicsStep(
             }
 
             if (vn < 0 && !isTeammatePassTrap) {
+              const playerDisk = isBallCollision ? (a.ball ? b : a) : null;
+              const prePlayerVx = playerDisk ? playerDisk.vx : 0;
+              const prePlayerVy = playerDisk ? playerDisk.vy : 0;
+
               const impulse = -((1 + eRest) * vn) / imSum;
               a.vx -= impulse * nx * imA;
               a.vy -= impulse * ny * imA;
               b.vx += impulse * nx * imB;
               b.vy += impulse * ny * imB;
 
-              // Strike transfer & heavy shooter follow-through damping
-              if (isBallCollision && ball) {
-                const playerDisk = a.ball ? b : a;
-                if (
-                  shotContext &&
-                  playerDisk?.teamIndex === shotContext.shotTeam &&
-                  playerDisk?.playerIndex === shotContext.shooterPlayerId
-                ) {
-                  if (shotContext.shotType === 'shot' || shotContext.shotType === 'clearance') {
-                    ball.vx *= 1.03;
-                    ball.vy *= 1.03;
-                  }
-                  if (wasFirstShooterStrike) {
-                    // Heavy stone feel: shooter transfers momentum into the ball and decelerates
-                    playerDisk.vx *= 0.52;
-                    playerDisk.vy *= 0.52;
+              if (isBallCollision && ball && playerDisk) {
+                // Natural Magnus Spin (Doğal Falso):
+                // Compute tangential component between striking player's velocity and collision normal
+                const p2bNx = a.ball ? -nx : nx;
+                const p2bNy = a.ball ? -ny : ny;
+                const tangentX = -p2bNy;
+                const tangentY = p2bNx;
+                const playerSpd = Math.hypot(prePlayerVx, prePlayerVy);
+                if (playerSpd > 65) {
+                  const vt = prePlayerVx * tangentX + prePlayerVy * tangentY;
+                  const offCenterRatio = Math.max(-0.85, Math.min(0.85, vt / playerSpd));
+                  if (Math.abs(offCenterRatio) > 0.05 && shotContext?.activeAbility !== 'curved_pass') {
+                    const spinDelta = offCenterRatio * 3.4;
+                    ball.spin = Math.max(-4.5, Math.min(4.5, (ball.spin ?? 0) + spinDelta));
                   }
                 }
+
+                if (
+                  shotContext &&
+                  playerDisk.teamIndex === shotContext.shotTeam &&
+                  playerDisk.playerIndex === shotContext.shooterPlayerId
+                ) {
+                  if (shotContext.shotType === 'shot' || shotContext.shotType === 'clearance') {
+                    const superShotBoost = shotContext.activeAbility === 'super_shot' ? 1.24 : 1.05;
+                    ball.vx *= superShotBoost;
+                    ball.vy *= superShotBoost;
+                  }
+                  if (shotContext.activeAbility === 'curved_pass') {
+                    ball.spin = (ball.x < CENTER_X ? 1 : -1) * 3.6;
+                  }
+                  if (wasFirstShooterStrike) {
+                    playerDisk.vx *= 0.52;
+                    playerDisk.vy *= 0.52;
+                    playerDisk.animState = shotContext.shotType === 'pass' ? 'pass' : 'kick';
+                    playerDisk.animTimer = 0.48;
+                  }
+                } else {
+                  if (isPenaltyMode && playerDisk.roleId === 1 && isKeeperInOwnPenaltyBox(playerDisk)) {
+                    playerDisk.animState = 'save';
+                    playerDisk.animTimer = 0.45;
+                    keeperSave = true;
+                  } else {
+                    playerDisk.animState = 'tackle';
+                    playerDisk.animTimer = 0.42;
+                  }
+                }
+                const maxAllowedBallSpeed =
+                  shotContext?.activeAbility === 'super_shot'
+                    ? MAX_BALL_SPEED * 1.22
+                    : MAX_BALL_SPEED;
                 const bSpd = Math.hypot(ball.vx, ball.vy);
-                if (bSpd > MAX_BALL_SPEED) {
-                  const scale = MAX_BALL_SPEED / bSpd;
+                if (bSpd > maxAllowedBallSpeed) {
+                  const scale = maxAllowedBallSpeed / bSpd;
                   ball.vx *= scale;
                   ball.vy *= scale;
                 }
+                if (wasFirstShooterStrike && bSpd > 240 && shotContext?.shotType !== 'pass') {
+                  ball.vz = Math.max(ball.vz ?? 0, Math.min(285, (bSpd - 200) * 0.52));
+                }
+              } else if (!isBallCollision && -vn > 115) {
+                const lighter = a.m <= b.m ? a : b;
+                lighter.animState = 'stumble';
+                lighter.animTimer = 0.55;
               }
             }
 
-            // If teammate trapped a pass (or any shot going to a teammate), stop ball and receiver immediately
             if (isTeammatePassTrap) {
               const playerDisk = a.ball ? b : a;
-              const dxTB = ball.x - playerDisk.x;
-              const dyTB = ball.y - playerDisk.y;
-              const lenTB = Math.hypot(dxTB, dyTB) || 1;
-              const trapDist = playerDisk.r + ball.r + 2.0;
+              // Cushion the ball softly in front of the receiver (toward opponent goal) instead of freezing at 0 speed
+              const attackDirY = playerDisk.teamIndex === 0 ? -1 : 1;
+              const dxContact = (ball.x - playerDisk.x) * 0.65;
+              const dyContact = (ball.y - playerDisk.y) * 0.35 + attackDirY * 10;
+              const lenContact = Math.hypot(dxContact, dyContact) || 1;
+              const ux = dxContact / lenContact;
+              const uy = dyContact / lenContact;
+              const trapDist = playerDisk.r + ball.r + 3.5;
               ball.x = Math.max(
-                PITCH_LEFT + ball.r,
-                Math.min(PITCH_RIGHT - ball.r, playerDisk.x + (dxTB / lenTB) * trapDist)
+                PITCH_LEFT + ball.r + 2,
+                Math.min(PITCH_RIGHT - ball.r - 2, playerDisk.x + ux * trapDist)
               );
               ball.y = Math.max(
-                PITCH_TOP + ball.r,
-                Math.min(PITCH_BOTTOM - ball.r, playerDisk.y + (dyTB / lenTB) * trapDist)
+                PITCH_TOP + ball.r + 2,
+                Math.min(PITCH_BOTTOM - ball.r - 2, playerDisk.y + uy * trapDist)
               );
-              ball.vx = 0;
-              ball.vy = 0;
-              playerDisk.vx = 0;
-              playerDisk.vy = 0;
+              // Gentle first-touch cushion roll in front of the receiver
+              ball.vx = ux * 16;
+              ball.vy = uy * 16;
+              ball.vz = 0;
+              ball.z = 0;
+              ball.spin = 0;
+              playerDisk.vx *= 0.15;
+              playerDisk.vy *= 0.15;
+              playerDisk.facingAngle = Math.atan2(uy, ux);
+              playerDisk.animState = 'pass';
+              playerDisk.animTimer = 0.35;
               if (shotContext) {
                 shotContext.shotType = 'pass';
-                const shooterOffset = shotContext.shotTeam === 1 ? PLAYERS_PER_TEAM : 0;
+                const teamSz = getTeamSizeFromDisks(disks);
+                const shooterOffset = shotContext.shotTeam === 1 ? teamSz : 0;
                 const shooterDisk = disks[shooterOffset + shotContext.shooterPlayerId];
                 if (shooterDisk) {
                   shooterDisk.vx *= 0.15;
@@ -548,7 +1017,6 @@ export function physicsStep(
       }
     }
 
-    // B) Circular Goal Posts Collision for ALL disks (players cannot clip through posts)
     for (let i = 0; i < disks.length; i++) {
       const d = disks[i];
       for (const [px, py] of GOAL_POSTS) {
@@ -560,123 +1028,203 @@ export function physicsStep(
         if (dist < minD && dist > 0.0001) {
           const nx = dx / dist;
           const ny = dy / dist;
-          const overlap = minD - dist;
 
           d.x = px + nx * minD;
           d.y = py + ny * minD;
 
           const vn = d.vx * nx + d.vy * ny;
           if (vn < 0) {
-            d.vx -= 1.7 * vn * nx;
-            d.vy -= 1.7 * vn * ny;
             if (d.ball) {
+              // Exact specular reflection off circular goal post
+              d.vx -= 2 * vn * nx;
+              d.vy -= 2 * vn * ny;
               postHit = true;
+              ballWallOrPostBounced = true;
               highestImpulse = Math.max(highestImpulse, -vn * 1.5);
+            } else {
+              // Footballers reflect elastically off circular goalposts
+              d.vx -= (1 + 0.72) * vn * nx;
+              d.vy -= (1 + 0.72) * vn * ny;
+              d.facingAngle = Math.atan2(d.vy, d.vx);
+              highestImpulse = Math.max(highestImpulse, -vn * 0.65);
             }
           }
         }
       }
     }
 
-    // C) Pitch Boundary Constraints for ALL disks
     for (let i = 0; i < disks.length; i++) {
       const o = disks[i];
       const r = o.r;
-      const e = o.ball ? 0.82 : 0.50;
 
-      // Left & right sidelines
-      if (o.x < PITCH_LEFT + r) {
-        o.x = PITCH_LEFT + r;
-        if (o.vx < 0) {
-          o.vx = -o.vx * e;
-          if (o.ball) sidelineHit = true;
+      if (!o.ball) {
+        // Footballers bounce off touchlines (Taç) and goal-lines (Aut) with exact optical reflection
+        // (angle of incidence === angle of reflection) instead of sliding parallel along the boundary.
+        let playerReflected = false;
+        if (o.x < PITCH_LEFT + r) {
+          o.x = PITCH_LEFT + r;
+          if (o.vx < 0) {
+            o.vx = -o.vx * PLAYER_WALL_BOUNCE_RETENTION;
+            o.vy = o.vy * PLAYER_WALL_BOUNCE_RETENTION;
+            playerReflected = true;
+          }
+        } else if (o.x > PITCH_RIGHT - r) {
+          o.x = PITCH_RIGHT - r;
+          if (o.vx > 0) {
+            o.vx = -o.vx * PLAYER_WALL_BOUNCE_RETENTION;
+            o.vy = o.vy * PLAYER_WALL_BOUNCE_RETENTION;
+            playerReflected = true;
+          }
         }
-      } else if (o.x > PITCH_RIGHT - r) {
-        o.x = PITCH_RIGHT - r;
-        if (o.vx > 0) {
-          o.vx = -o.vx * e;
-          if (o.ball) sidelineHit = true;
-        }
-      }
 
-      // Top & bottom goal mouth or endlines
-      if (o.ball && o.x > GOAL_LEFT + 2 && o.x < GOAL_RIGHT - 2) {
-        // Goal net entry
-        if (o.y < PITCH_TOP) {
-          goal = 1; // Team 0 scored into Team 1's goal
-          if (o.y < PITCH_TOP - 32) {
-            o.y = PITCH_TOP - 32;
-            o.vy = Math.abs(o.vy) * 0.25;
-          }
-          if (o.x < GOAL_LEFT + r) {
-            o.x = GOAL_LEFT + r;
-            o.vx = Math.abs(o.vx) * 0.3;
-          } else if (o.x > GOAL_RIGHT - r) {
-            o.x = GOAL_RIGHT - r;
-            o.vx = -Math.abs(o.vx) * 0.3;
-          }
-        } else if (o.y > PITCH_BOTTOM) {
-          goal = 2; // Team 1 scored into Team 0's goal
-          if (o.y > PITCH_BOTTOM + 32) {
-            o.y = PITCH_BOTTOM + 32;
-            o.vy = -Math.abs(o.vy) * 0.25;
-          }
-          if (o.x < GOAL_LEFT + r) {
-            o.x = GOAL_LEFT + r;
-            o.vx = Math.abs(o.vx) * 0.3;
-          } else if (o.x > GOAL_RIGHT - r) {
-            o.x = GOAL_RIGHT - r;
-            o.vx = -Math.abs(o.vx) * 0.3;
-          }
-        }
-      } else {
-        // Normal endline bounce (cannot be pushed off pitch)
         if (o.y < PITCH_TOP + r) {
           o.y = PITCH_TOP + r;
           if (o.vy < 0) {
-            o.vy = -o.vy * e;
-            if (o.ball) endlineOut = true;
+            o.vy = -o.vy * PLAYER_WALL_BOUNCE_RETENTION;
+            o.vx = o.vx * PLAYER_WALL_BOUNCE_RETENTION;
+            playerReflected = true;
           }
         } else if (o.y > PITCH_BOTTOM - r) {
           o.y = PITCH_BOTTOM - r;
           if (o.vy > 0) {
-            o.vy = -o.vy * e;
-            if (o.ball) endlineOut = true;
+            o.vy = -o.vy * PLAYER_WALL_BOUNCE_RETENTION;
+            o.vx = o.vx * PLAYER_WALL_BOUNCE_RETENTION;
+            playerReflected = true;
+          }
+        }
+
+        if (playerReflected) {
+          const pSpeed = Math.hypot(o.vx, o.vy);
+          if (pSpeed > 5) {
+            o.facingAngle = Math.atan2(o.vy, o.vx);
+          }
+          highestImpulse = Math.max(highestImpulse, pSpeed * 0.45);
+        }
+        continue;
+      }
+
+      // Ball collision with left & right invisible sideline walls
+      if (o.x < PITCH_LEFT + r) {
+        o.x = PITCH_LEFT + r;
+        if (o.vx < 0) {
+          o.vx = -o.vx;
+          ballWallBouncedOrReflected();
+        }
+      } else if (o.x > PITCH_RIGHT - r) {
+        o.x = PITCH_RIGHT - r;
+        if (o.vx > 0) {
+          o.vx = -o.vx;
+          ballWallBouncedOrReflected();
+        }
+      }
+
+      // Goal mouth vs. Goal-line invisible walls & Crossbar (Üst Direk)
+      const inGoalMouthX =
+        o.x > GOAL_LEFT + POST_RADIUS * 0.5 && o.x < GOAL_RIGHT - POST_RADIUS * 0.5;
+      const ballZ = o.z ?? 0;
+
+      if (inGoalMouthX) {
+        if (ballZ >= 40) {
+          // Crossbar (Üst Direk) hit: reflects back into the pitch
+          if (o.y < PITCH_TOP + r) {
+            o.y = PITCH_TOP + r;
+            if (o.vy < 0) {
+              o.vy = -o.vy;
+              o.vz = Math.abs(o.vz ?? 0) * 0.65;
+              postHit = true;
+              ballWallBouncedOrReflected();
+            }
+          } else if (o.y > PITCH_BOTTOM - r) {
+            o.y = PITCH_BOTTOM - r;
+            if (o.vy > 0) {
+              o.vy = -o.vy;
+              o.vz = Math.abs(o.vz ?? 0) * 0.65;
+              postHit = true;
+              ballWallBouncedOrReflected();
+            }
+          }
+        } else {
+          // Open goal mouth under crossbar: ball crosses goal line between posts -> GOAL!
+          if (o.y < PITCH_TOP - 2) {
+            goal = 1;
+            if (o.y < PITCH_TOP - 32) {
+              o.y = PITCH_TOP - 32;
+              o.vy = Math.abs(o.vy) * 0.25;
+            }
+            if (o.x < GOAL_LEFT + r) {
+              o.x = GOAL_LEFT + r;
+              o.vx = Math.abs(o.vx) * 0.3;
+            } else if (o.x > GOAL_RIGHT - r) {
+              o.x = GOAL_RIGHT - r;
+              o.vx = -Math.abs(o.vx) * 0.3;
+            }
+          } else if (o.y > PITCH_BOTTOM + 2) {
+            goal = 2;
+            if (o.y > PITCH_BOTTOM + 32) {
+              o.y = PITCH_BOTTOM + 32;
+              o.vy = -Math.abs(o.vy) * 0.25;
+            }
+            if (o.x < GOAL_LEFT + r) {
+              o.x = GOAL_LEFT + r;
+              o.vx = Math.abs(o.vx) * 0.3;
+            } else if (o.x > GOAL_RIGHT - r) {
+              o.x = GOAL_RIGHT - r;
+              o.vx = -Math.abs(o.vx) * 0.3;
+            }
+          }
+        }
+      } else {
+        // Invisible goal-line walls outside the goal mouth: reflect back into pitch
+        if (o.y < PITCH_TOP + r) {
+          o.y = PITCH_TOP + r;
+          if (o.vy < 0) {
+            o.vy = -o.vy;
+            ballWallBouncedOrReflected();
+          }
+        } else if (o.y > PITCH_BOTTOM - r) {
+          o.y = PITCH_BOTTOM - r;
+          if (o.vy > 0) {
+            o.vy = -o.vy;
+            ballWallBouncedOrReflected();
           }
         }
       }
     }
   }
 
-  // 3. Magnetic Pass Reception ("Snap-to-Control"):
-  // Works for BOTH locked passes AND manual shots/kicks! Whenever a ball kicked by the active team
-  // passes within a teammate's control zone, the teammate traps and controls the ball at their feet.
+  function ballWallBouncedOrReflected() {
+    ballWallOrPostBounced = true;
+  }
+
+  // Apply 25% speed loss (retaining 75% of speed) while preserving exact reflection direction
+  if (ballWallOrPostBounced && ball && goal === 0) {
+    ball.vx *= WALL_BOUNCE_RETENTION;
+    ball.vy *= WALL_BOUNCE_RETENTION;
+    highestImpulse = Math.max(highestImpulse, Math.hypot(ball.vx, ball.vy) * 0.6);
+  }
+
+  const isIntentionalPassContext =
+    shotContext?.shotType === 'pass' || shotContext?.activeAbility === 'curved_pass';
+
   if (
     goal === 0 &&
     ball &&
     shotContext &&
+    isIntentionalPassContext &&
     !shotContext.passDisabled &&
     !shotContext.extraShotAlreadyGranted &&
     shotContext.shooterTouchedBall &&
     shotContext.lastTouchTeam === shotContext.shotTeam
   ) {
     const ballSpeed = Math.hypot(ball.vx, ball.vy);
-    const isGoalMouthShot =
-      ball.x > GOAL_LEFT - 10 &&
-      ball.x < GOAL_RIGHT + 10 &&
-      ((shotContext.shotTeam === 0 && ball.y < PITCH_TOP + 55 && ball.vy < -100) ||
-        (shotContext.shotTeam === 1 && ball.y > PITCH_BOTTOM - 55 && ball.vy > 100));
-
     const travelFromStart = Math.hypot(
       ball.x - shotContext.ballStartX,
       ball.y - shotContext.ballStartY
     );
 
-    if (
-      !isGoalMouthShot &&
-      travelFromStart >= 20 &&
-      (shotContext.shotType === 'pass' || ballSpeed <= 520)
-    ) {
+    const curvedPassBonus = shotContext.activeAbility === 'curved_pass' ? 22 : 0;
+
+    if (travelFromStart >= 20 && ballSpeed > 18) {
       let bestTm: Disk | null = null;
       let bestTmDist = Infinity;
       let closestOppDist = Infinity;
@@ -691,16 +1239,11 @@ export function physicsStep(
               d.x - shotContext.ballStartX,
               d.y - shotContext.ballStartY
             );
-            const snapThreshold = Math.min(PASS_CONTACT_RADIUS - 2, d.r + ball.r + 22); // ~48-52px magnetic reception zone
-            const dotMovement = (ball.x - d.x) * ball.vx + (ball.y - d.y) * ball.vy;
-            const canTrapNow =
-              shotContext.shotType === 'pass' ||
-              ballSpeed <= 250 ||
-              dist <= d.r + ball.r + 12 ||
-              dotMovement >= -15;
-
+            const snapThreshold = Math.min(
+              PASS_CONTACT_RADIUS - 2 + curvedPassBonus,
+              d.r + ball.r + 22 + curvedPassBonus
+            );
             if (
-              canTrapNow &&
               dist <= snapThreshold &&
               originDist <= PASS_MAX_DISTANCE &&
               dist < bestTmDist
@@ -717,26 +1260,39 @@ export function physicsStep(
       }
 
       if (bestTm && closestOppDist > bestTmDist + 4) {
-        // Snap ball cleanly to the teammate's control range (just outside collision radius so 0 overlap)
-        const dxTB = ball.x - bestTm.x;
-        const dyTB = ball.y - bestTm.y;
-        const lenTB = Math.hypot(dxTB, dyTB) || 1;
-        const snapDist = bestTm.r + ball.r + 2.5;
+        const attackDirY = bestTm.teamIndex === 0 ? -1 : 1;
+        const dxContact = (ball.x - bestTm.x) * 0.65;
+        const dyContact = (ball.y - bestTm.y) * 0.35 + attackDirY * 10;
+        const lenContact = Math.hypot(dxContact, dyContact) || 1;
+        const ux = dxContact / lenContact;
+        const uy = dyContact / lenContact;
+        const snapDist = bestTm.r + ball.r + 3.5;
         ball.x = Math.max(
-          PITCH_LEFT + ball.r,
-          Math.min(PITCH_RIGHT - ball.r, bestTm.x + (dxTB / lenTB) * snapDist)
+          PITCH_LEFT + ball.r + 2,
+          Math.min(PITCH_RIGHT - ball.r - 2, bestTm.x + ux * snapDist)
         );
         ball.y = Math.max(
-          PITCH_TOP + ball.r,
-          Math.min(PITCH_BOTTOM - ball.r, bestTm.y + (dyTB / lenTB) * snapDist)
+          PITCH_TOP + ball.r + 2,
+          Math.min(PITCH_BOTTOM - ball.r - 2, bestTm.y + uy * snapDist)
         );
-        ball.vx = 0;
-        ball.vy = 0;
-        bestTm.vx = 0;
-        bestTm.vy = 0;
+        // Cushion the ball gently in front of the teammate instead of freezing at 0 velocity
+        ball.vx = ux * 14;
+        ball.vy = uy * 14;
+        ball.vz = 0;
+        ball.z = 0;
+        ball.spin = 0;
+        bestTm.vx *= 0.15;
+        bestTm.vy *= 0.15;
+        bestTm.facingAngle = Math.atan2(uy, ux);
+        bestTm.animState = 'pass';
+        bestTm.animTimer = 0.35;
         shotContext.shotType = 'pass';
-        const shooterOffset = shotContext.shotTeam === 1 ? PLAYERS_PER_TEAM : 0;
-        const shooterDisk = disks[shooterOffset + shotContext.shooterPlayerId];
+        const shooterDisk = disks.find(
+          (d) =>
+            !d.ball &&
+            d.teamIndex === shotContext.shotTeam &&
+            d.playerIndex === shotContext.shooterPlayerId
+        );
         if (shooterDisk) {
           shooterDisk.vx *= 0.15;
           shooterDisk.vy *= 0.15;
@@ -755,14 +1311,109 @@ export function physicsStep(
     ballContactTeam,
     ballContactPlayerIndex,
     postHit,
-    endlineOut,
-    sidelineHit,
+    keeperSave,
   };
 }
 
 /**
- * Checks if any disk has active velocity above threshold.
+ * Checks whether the ball is right next to a sideline, endline wall, or pitch corner.
  */
+export function isBallNearWallOrCorner(ball: Disk, margin = 20): boolean {
+  if (!ball) return false;
+  const r = ball.r || BALL_RADIUS;
+  const nearLeft = ball.x <= PITCH_LEFT + r + margin;
+  const nearRight = ball.x >= PITCH_RIGHT - r - margin;
+  const inGoalMouth =
+    ball.x > GOAL_LEFT + POST_RADIUS * 0.5 && ball.x < GOAL_RIGHT - POST_RADIUS * 0.5;
+  const nearTop = !inGoalMouth && ball.y <= PITCH_TOP + r + margin;
+  const nearBottom = !inGoalMouth && ball.y >= PITCH_BOTTOM - r - margin;
+  return nearLeft || nearRight || nearTop || nearBottom;
+}
+
+/**
+ * Gently nudges a ball that has been stuck near a corner or wall with very low speed
+ * for 2-3 seconds toward the closest player on the pitch.
+ */
+export function nudgeStuckWallBall(disks: Disk[]): boolean {
+  const ball = disks[disks.length - 1];
+  if (!ball || !ball.ball) return false;
+  if (!isBallNearWallOrCorner(ball, 24)) return false;
+
+  const closest = findClosestPlayerToBall(disks);
+  if (!closest) return false;
+
+  const targetDisk = disks[closest.diskIndex];
+  if (!targetDisk) return false;
+
+  let dirX = targetDisk.x - ball.x;
+  let dirY = targetDisk.y - ball.y;
+  let dist = Math.hypot(dirX, dirY);
+
+  // If the closest player is right against the ball pinning it to the wall,
+  // angle the push slightly toward the pitch interior beside that player
+  if (dist < targetDisk.r + ball.r + 8) {
+    dirX = (CENTER_X - ball.x) * 0.65 + dirX * 0.35;
+    dirY = (CENTER_Y - ball.y) * 0.65 + dirY * 0.35;
+    dist = Math.hypot(dirX, dirY);
+  }
+
+  if (dist < 0.001) {
+    dirX = CENTER_X - ball.x;
+    dirY = CENTER_Y - ball.y;
+    dist = Math.hypot(dirX, dirY) || 1;
+  }
+
+  let ux = dirX / dist;
+  let uy = dirY / dist;
+
+  // Ensure the nudge vector moves away from the wall/corner the ball is touching
+  const r = ball.r || BALL_RADIUS;
+  if (ball.x <= PITCH_LEFT + r + 16 && ux < 0.25) ux = 0.35;
+  if (ball.x >= PITCH_RIGHT - r - 16 && ux > -0.25) ux = -0.35;
+  if (ball.y <= PITCH_TOP + r + 16 && uy < 0.25) uy = 0.35;
+  if (ball.y >= PITCH_BOTTOM - r - 16 && uy > -0.25) uy = -0.35;
+
+  const norm = Math.hypot(ux, uy) || 1;
+  ux /= norm;
+  uy /= norm;
+
+  const nudgeSpeed = 115;
+  ball.x = Math.max(PITCH_LEFT + r + 3, Math.min(PITCH_RIGHT - r - 3, ball.x + ux * 6));
+  ball.y = Math.max(PITCH_TOP + r + 3, Math.min(PITCH_BOTTOM - r - 3, ball.y + uy * 6));
+  ball.vx = ux * nudgeSpeed;
+  ball.vy = uy * nudgeSpeed;
+  return true;
+}
+
+/**
+ * Goalkeepers are now freely moving players without artificial auto-clearance.
+ * Only delegates to wall/corner stuck ball nudge (`nudgeStuckWallBall`) if the ball is trapped at a wall.
+ */
+export function checkAndClearGoalkeeperStuckBall(
+  disks: Disk[],
+  currentTimer: number,
+  dt: number,
+  thresholdSeconds = 2.3
+): { cleared: boolean; keeperTeam: number | null; nextTimer: number } {
+  const ball = disks[disks.length - 1];
+  if (!ball || !ball.ball) {
+    return { cleared: false, keeperTeam: null, nextTimer: 0 };
+  }
+
+  const ballSpeed = Math.hypot(ball.vx, ball.vy);
+  if (!isBallNearWallOrCorner(ball, 20) || ballSpeed >= 18) {
+    return { cleared: false, keeperTeam: null, nextTimer: 0 };
+  }
+
+  const nextTimer = currentTimer + dt;
+  if (nextTimer < thresholdSeconds) {
+    return { cleared: false, keeperTeam: null, nextTimer };
+  }
+
+  const nudged = nudgeStuckWallBall(disks);
+  return { cleared: nudged, keeperTeam: null, nextTimer: 0 };
+}
+
 export function areDisksMoving(disks: Disk[], minSpeedSq = MIN_VELOCITY_SQ): boolean {
   for (let i = 0; i < disks.length; i++) {
     const o = disks[i];
@@ -789,15 +1440,13 @@ export interface PassResult {
     | 'extra_shot_limit';
 }
 
-/**
- * Finds the closest player disk to the ball (optionally filtered by team).
- */
 export function findClosestPlayerToBall(
   disks: Disk[],
   teamIndex?: number
 ): { diskIndex: number; playerIndex: number; teamIndex: number; distance: number } | null {
   const ball = disks[disks.length - 1];
   if (!ball || !ball.ball) return null;
+  const teamSize = getTeamSizeFromDisks(disks);
 
   let minDist = Infinity;
   let bestDiskIdx = -1;
@@ -813,7 +1462,7 @@ export function findClosestPlayerToBall(
     if (dist < minDist) {
       minDist = dist;
       bestDiskIdx = i;
-      bestPlayerIdx = d.playerIndex ?? (i % PLAYERS_PER_TEAM);
+      bestPlayerIdx = d.playerIndex ?? (i % teamSize);
       bestTeamIdx = d.teamIndex ?? 0;
     }
   }
@@ -827,10 +1476,6 @@ export function findClosestPlayerToBall(
   };
 }
 
-/**
- * Finds the top N closest outfield defenders on the specified team to press the ball.
- * Excludes the Goalkeeper (roleId === 1) so the keeper stays protecting the goal.
- */
 export function findClosestDefendersToBall(
   disks: Disk[],
   teamIndex: number,
@@ -843,7 +1488,7 @@ export function findClosestDefendersToBall(
   for (let i = 0; i < disks.length - 1; i++) {
     const d = disks[i];
     if (d.ball || d.teamIndex !== teamIndex) continue;
-    if (d.roleId === 1) continue; // Keep goalkeeper in goal
+    if (d.roleId === 1) continue;
     const dist = Math.hypot(d.x - ball.x, d.y - ball.y);
     candidates.push({ diskIndex: i, dist });
   }
@@ -852,13 +1497,6 @@ export function findClosestDefendersToBall(
   return candidates.slice(0, count).map((c) => c.diskIndex);
 }
 
-/**
- * Determines whether a player disk is within PASS_CONTACT_RADIUS of the ball.
- * Distance is measured strictly from player center to ball center and compared
- * against PASS_CONTACT_RADIUS.
- * A player outside this radius cannot initiate a pass, receive a pass, control the ball,
- * or earn an extra shot.
- */
 export function canPlayerControlBall(
   playerDisk: Disk,
   ballDisk: Disk,
@@ -872,12 +1510,6 @@ export function canPlayerControlBall(
 
 export type TurnMode = 'FREE_CHOICE' | 'PASS_RECEIVER_ONLY';
 
-/**
- * Checks whether a player on the active team can be selected to shoot based on turnMode.
- * - In 'FREE_CHOICE': When a team gains the turn, the user can select ANY player on their team.
- *   The system does NOT force selecting only the closest player!
- * - In 'PASS_RECEIVER_ONLY': Only the designated receiver player (who must be within PASS_CONTACT_RADIUS) can shoot!
- */
 export function isPlayerSelectable(
   playerIndex: number,
   turnMode: TurnMode,
@@ -890,7 +1522,8 @@ export function isPlayerSelectable(
       return false;
     }
     if (disks && activeTeam !== undefined) {
-      const receiverDisk = disks[activeTeam * PLAYERS_PER_TEAM + passReceiverPlayerIndex];
+      const teamSize = getTeamSizeFromDisks(disks);
+      const receiverDisk = disks[activeTeam * teamSize + passReceiverPlayerIndex];
       const ball = disks[disks.length - 1];
       if (!receiverDisk || !ball || !canPlayerControlBall(receiverDisk, ball, PASS_CONTACT_RADIUS)) {
         return false;
@@ -898,13 +1531,9 @@ export function isPlayerSelectable(
     }
     return true;
   }
-  // In FREE_CHOICE, user can select any player of their team
   return true;
 }
 
-/**
- * Calculates perpendicular distance from a point to a 2D line segment.
- */
 export function distancePointToSegment(
   px: number,
   py: number,
@@ -923,13 +1552,6 @@ export function distancePointToSegment(
   return Math.hypot(px - projX, py - projY);
 }
 
-/**
- * Finds a valid pass target teammate when aiming a flick.
- * Enforces:
- * 1. Shooter MUST be within PASS_CONTACT_RADIUS (or close enough to kick the ball).
- * 2. Teammate MUST be within PASS_MAX_DISTANCE of both the shooter and the ball.
- * 3. Teammate MUST be within the forward directional cone (dot >= PASS_DIRECTION_MIN_COS).
- */
 export function findValidPassTarget(
   disks: Disk[],
   activeTeam: number,
@@ -940,54 +1562,72 @@ export function findValidPassTarget(
   interactionRadius = PASS_CONTACT_RADIUS
 ): { playerIndex: number; diskIndex: number; distance: number } | null {
   const ball = disks[disks.length - 1];
-  const teamOffset = activeTeam === 1 ? PLAYERS_PER_TEAM : 0;
+  const teamSize = getTeamSizeFromDisks(disks);
+  const teamOffset = activeTeam === 1 ? teamSize : 0;
   const shooterDisk = disks[teamOffset + shooterPlayerIndex];
   if (!ball || !shooterDisk) return null;
 
   const shooterToBallDist = Math.hypot(shooterDisk.x - ball.x, shooterDisk.y - ball.y);
-  // Shooter must be within interactionRadius (or within strike range of the ball) to initiate a pass
+  let effectiveBallDirX = aimDirX;
+  let effectiveBallDirY = aimDirY;
+
   if (shooterToBallDist > Math.max(interactionRadius, 62)) {
-    return null;
+    if (shooterToBallDist > 180) {
+      return null;
+    }
+    // Shooter is striking the ball from medium distance: use billiard impact direction
+    const impact = predictBallImpactDirection(shooterDisk, ball, aimDirX, aimDirY, 0.78, false);
+    if (!impact.willHitBall) {
+      return null;
+    }
+    effectiveBallDirX = impact.ballDirX;
+    effectiveBallDirY = impact.ballDirY;
   }
 
   let bestTargetPlayerIdx = -1;
   let bestTargetDiskIdx = -1;
-  let bestTargetDist = Infinity;
-  let bestDot = PASS_AIM_LOCK_COS;
+  let bestScore = -Infinity;
+  let bestDist = 0;
 
-  for (let i = 0; i < PLAYERS_PER_TEAM; i++) {
+  for (let i = 0; i < teamSize; i++) {
     if (i === shooterPlayerIndex) continue;
     const diskIdx = teamOffset + i;
     const tm = disks[diskIdx];
     if (!tm) continue;
 
-    const distFromBall = Math.hypot(tm.x - ball.x, tm.y - ball.y);
-    const distFromShooter = Math.hypot(tm.x - shooterDisk.x, tm.y - shooterDisk.y);
+    const dx = tm.x - ball.x;
+    const dy = tm.y - ball.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 24 || dist > maxPassDistance) continue;
 
-    // Teammate must be strictly within PASS_MAX_DISTANCE
-    if (
-      distFromBall <= maxPassDistance &&
-      distFromShooter <= maxPassDistance &&
-      distFromBall > 16
-    ) {
-      const vecFromShooterX = tm.x - shooterDisk.x;
-      const vecFromShooterY = tm.y - shooterDisk.y;
-      const vecShooterLen = Math.hypot(vecFromShooterX, vecFromShooterY);
-      if (vecShooterLen < 1) continue;
+    const dirX = dx / dist;
+    const dirY = dy / dist;
+    const cos = dirX * effectiveBallDirX + dirY * effectiveBallDirY;
 
-      const dotShooter =
-        (aimDirX * vecFromShooterX + aimDirY * vecFromShooterY) / vecShooterLen;
+    if (cos >= PASS_AIM_LOCK_COS) {
+      // Check if an opponent directly blocks the pass corridor
+      let blockedByOpponent = false;
+      for (let j = 0; j < disks.length - 1; j++) {
+        const opp = disks[j];
+        if (!opp || opp.ball || opp.teamIndex === activeTeam) continue;
+        const dStart = Math.hypot(opp.x - ball.x, opp.y - ball.y);
+        const dEnd = Math.hypot(opp.x - tm.x, opp.y - tm.y);
+        if (dStart < dist && dEnd < dist) {
+          const perp = distancePointToSegment(opp.x, opp.y, ball.x, ball.y, tm.x, tm.y);
+          if (perp < opp.r + ball.r - 2) {
+            blockedByOpponent = true;
+            break;
+          }
+        }
+      }
+      if (blockedByOpponent) continue;
 
-      // Perpendicular distance from teammate center to the user's aim ray
-      const perpDist =
-        vecShooterLen * Math.sqrt(Math.max(0, 1 - Math.min(1, dotShooter * dotShooter)));
-      const maxLockRadius = (tm.r || PLAYER_RADIUS) + 14; // ~30px corridor around teammate
-
-      if (dotShooter >= bestDot && perpDist <= maxLockRadius) {
-        bestDot = dotShooter;
+      const score = cos * 100 - dist * 0.08;
+      if (score > bestScore) {
+        bestScore = score;
         bestTargetPlayerIdx = i;
         bestTargetDiskIdx = diskIdx;
-        bestTargetDist = distFromBall;
+        bestDist = dist;
       }
     }
   }
@@ -996,41 +1636,41 @@ export function findValidPassTarget(
   return {
     playerIndex: bestTargetPlayerIdx,
     diskIndex: bestTargetDiskIdx,
-    distance: Math.round(bestTargetDist),
+    distance: bestDist,
   };
 }
 
 /**
- * Evaluates whether a shot resulted in a successful pass to a teammate.
- * Strict conditions:
- * a) Ball last touched by teammate A: lastTouchTeam must be activeTeam (never opponent).
- * b) Ball entered or stopped in PASS_CONTACT_RADIUS of teammate B (measured player center to ball center).
- * c) Distance between A and B must NOT exceed PASS_MAX_DISTANCE.
- * d) Opponent last touch NEVER counts as pass.
- * e) No double extra turns from the same shot.
+ * Evaluates whether a completed move resulted in a valid pass to a teammate.
+ * Supports both simple 4-argument calls (disks, activeTeam, shooterPlayerIndex, maxPassDistance)
+ * and full 8-argument calls with targetTeammateDiskIdx, ballEnteredCaptureZone, interactionRadius, and shotContext.
  */
 export function checkPassSuccess(
   disks: Disk[],
   activeTeam: number,
   shooterPlayerIndex: number,
-  targetTeammateDiskIndex: number | null = null,
-  didBallEnterCaptureArea = false,
-  maxDistance = PASS_MAX_DISTANCE,
-  captureRadius = PASS_CONTACT_RADIUS,
+  arg4?: number | null,
+  ballEnteredCaptureZone = false,
+  maxPassDistance = PASS_MAX_DISTANCE,
+  interactionRadius = PASS_CONTACT_RADIUS,
   shotContext?: ShotTrackingContext
 ): PassResult {
   const ball = disks[disks.length - 1];
-  if (!ball || !ball.ball) return { isPass: false, reason: 'no_ball' };
-
-  // Legacy overload compatibility
-  let resolvedTargetDiskIdx = targetTeammateDiskIndex;
-  let resolvedMaxDistance = maxDistance;
-  if (typeof targetTeammateDiskIndex === 'number' && targetTeammateDiskIndex >= disks.length) {
-    resolvedMaxDistance = targetTeammateDiskIndex;
-    resolvedTargetDiskIdx = null;
+  if (!ball || !ball.ball) {
+    return { isPass: false, reason: 'no_ball' };
   }
 
-  // Strict Context validation
+  let targetTeammateDiskIdx: number | null = null;
+  let effectiveMaxDist = maxPassDistance;
+
+  // Support 4-argument overload: checkPassSuccess(disks, activeTeam, shooterPlayerIndex, PASS_MAX_DISTANCE)
+  if (typeof arg4 === 'number' && arg4 > 30 && arguments.length <= 4) {
+    effectiveMaxDist = arg4;
+    targetTeammateDiskIdx = null;
+  } else {
+    targetTeammateDiskIdx = arg4 ?? null;
+  }
+
   if (shotContext) {
     if (shotContext.passDisabled) {
       return { isPass: false, reason: 'not_captured' };
@@ -1038,130 +1678,72 @@ export function checkPassSuccess(
     if (shotContext.extraShotAlreadyGranted) {
       return { isPass: false, reason: 'extra_shot_limit' };
     }
-    // Condition d: Opponent shot/touch NEVER counts as pass
     if (shotContext.shotTeam !== activeTeam || shotContext.lastTouchTeam !== activeTeam) {
       return { isPass: false, reason: 'wrong_touch_team' };
     }
-    // Condition a: Shooter A was in interaction range and touched the ball
     if (!shotContext.shooterWasInInteractionRadius || !shotContext.shooterTouchedBall) {
       return { isPass: false, reason: 'shooter_not_in_radius' };
     }
-    if (shotContext.shotType === 'interception') {
-      return { isPass: false, reason: 'wrong_touch_team' };
-    }
   }
 
-  const teamOffset = activeTeam === 1 ? PLAYERS_PER_TEAM : 0;
+  const teamSize = getTeamSizeFromDisks(disks);
+  const teamOffset = activeTeam === 1 ? teamSize : 0;
   const shooterDisk = disks[teamOffset + shooterPlayerIndex];
 
-  let closestTeammateDist = Infinity;
+  let closestTeammateIdx = -1;
   let closestTeammateDiskIdx = -1;
-  let closestOpponentDist = Infinity;
+  let minTeammateDist = Infinity;
+  let minOpponentDist = Infinity;
 
   for (let i = 0; i < disks.length - 1; i++) {
     const d = disks[i];
     if (d.ball) continue;
-    const distToBallCenter = Math.hypot(d.x - ball.x, d.y - ball.y);
+    const dist = Math.hypot(d.x - ball.x, d.y - ball.y);
 
     if (d.teamIndex === activeTeam) {
-      if (d.playerIndex !== shooterPlayerIndex) {
-        if (distToBallCenter < closestTeammateDist) {
-          closestTeammateDist = distToBallCenter;
-          closestTeammateDiskIdx = i;
-        }
+      const pIdx = d.playerIndex ?? (i - teamOffset);
+      if (pIdx === shooterPlayerIndex) continue;
+      if (dist < minTeammateDist) {
+        minTeammateDist = dist;
+        closestTeammateIdx = pIdx;
+        closestTeammateDiskIdx = i;
       }
     } else {
-      if (distToBallCenter < closestOpponentDist) {
-        closestOpponentDist = distToBallCenter;
+      if (dist < minOpponentDist) {
+        minOpponentDist = dist;
       }
     }
   }
 
-  const validateCandidateReceiver = (candDiskIdx: number): PassResult => {
-    const receiver = disks[candDiskIdx];
-    if (!receiver || receiver.teamIndex !== activeTeam || receiver.playerIndex === shooterPlayerIndex) {
-      return { isPass: false, reason: 'not_captured' };
-    }
+  if (closestTeammateIdx === -1 || minTeammateDist > interactionRadius) {
+    return { isPass: false, reason: 'not_captured' };
+  }
 
-    // Condition b: Distance measured from player center to ball center <= PASS_CONTACT_RADIUS
-    const distToBall = Math.hypot(receiver.x - ball.x, receiver.y - ball.y);
-    const maxAllowedBallDist = Math.max(captureRadius, (receiver.r || PLAYER_RADIUS) * 3);
+  if (minOpponentDist < minTeammateDist - 1.5) {
+    return { isPass: false, reason: 'intercepted_by_opponent' };
+  }
 
-    if (distToBall > maxAllowedBallDist || distToBall > PASS_CONTACT_RADIUS) {
-      return {
-        isPass: false,
-        receiverPlayerIndex: receiver.playerIndex,
-        distance: Math.round(distToBall),
-        reason: 'not_captured',
-      };
-    }
+  const receiverDisk = disks[closestTeammateDiskIdx];
+  const originX = shotContext ? shotContext.ballStartX : shooterDisk ? shooterDisk.x : ball.x;
+  const originY = shotContext ? shotContext.ballStartY : shooterDisk ? shooterDisk.y : ball.y;
+  const passTravelDist = Math.hypot(receiverDisk.x - originX, receiverDisk.y - originY);
 
-    // Condition c: Distance from ball start point to receiver B must be <= PASS_MAX_DISTANCE
-    if (shotContext) {
-      const passOriginDist = Math.hypot(
-        receiver.x - shotContext.ballStartX,
-        receiver.y - shotContext.ballStartY
-      );
+  if (passTravelDist > effectiveMaxDist) {
+    return { isPass: false, reason: 'out_of_range' };
+  }
 
-      if (passOriginDist > resolvedMaxDistance) {
-        return {
-          isPass: false,
-          receiverPlayerIndex: receiver.playerIndex,
-          distance: Math.round(passOriginDist),
-          reason: 'out_of_range',
-        };
-      }
-    } else if (shooterDisk) {
-      const distAtoB = Math.hypot(receiver.x - shooterDisk.x, receiver.y - shooterDisk.y);
-      if (distAtoB > resolvedMaxDistance || distToBall > resolvedMaxDistance) {
-        return {
-          isPass: false,
-          receiverPlayerIndex: receiver.playerIndex,
-          distance: Math.round(distAtoB),
-          reason: 'out_of_range',
-        };
-      }
-    }
+  void targetTeammateDiskIdx;
+  void ballEnteredCaptureZone;
 
-    // Opponent interception check: Opponent cannot be closer to ball than receiver
-    if (closestOpponentDist <= distToBall) {
-      return {
-        isPass: false,
-        receiverPlayerIndex: receiver.playerIndex,
-        distance: Math.round(distToBall),
-        reason: 'intercepted_by_opponent',
-      };
-    }
-
-    return {
-      isPass: true,
-      receiverPlayerIndex: receiver.playerIndex,
-      receiverDiskIndex: candDiskIdx,
-      distance: Math.round(distToBall),
-      reason: 'success',
-    };
+  return {
+    isPass: true,
+    receiverPlayerIndex: closestTeammateIdx,
+    receiverDiskIndex: closestTeammateDiskIdx,
+    distance: minTeammateDist,
+    reason: 'success',
   };
-
-  if (resolvedTargetDiskIdx !== null && disks[resolvedTargetDiskIdx]) {
-    const targetedRes = validateCandidateReceiver(resolvedTargetDiskIdx);
-    if (targetedRes.isPass || closestTeammateDiskIdx === -1 || closestTeammateDiskIdx === resolvedTargetDiskIdx) {
-      return targetedRes;
-    }
-    // If targeted receiver wasn't the one who received the ball, check if another teammate captured it
-    return validateCandidateReceiver(closestTeammateDiskIdx);
-  }
-
-  if (closestTeammateDiskIdx !== -1) {
-    return validateCandidateReceiver(closestTeammateDiskIdx);
-  }
-
-  return { isPass: false, reason: 'out_of_range' };
 }
 
-/**
- * Smoothly advances a defending player disk towards the ball or intercept point without teleporting.
- * Constrains the defender to valid pitch bounds.
- */
 export function stepDefenderClosing(
   defender: Disk,
   targetX: number,
@@ -1178,15 +1760,13 @@ export function stepDefenderClosing(
   const moveDist = Math.min(dist, speedPxSec * dt);
   defender.x += (dx / dist) * moveDist;
   defender.y += (dy / dist) * moveDist;
+  defender.facingAngle = Math.atan2(dy, dx);
+  defender.animState = 'run';
 
-  // Pitch constraints
   defender.x = Math.max(PITCH_LEFT + defender.r, Math.min(PITCH_RIGHT - defender.r, defender.x));
   defender.y = Math.max(PITCH_TOP + defender.r, Math.min(PITCH_BOTTOM - defender.r, defender.y));
 }
 
-/**
- * Checks if the defending player disk made physical contact with the moving ball (interception).
- */
 export function checkDefenderInterception(defender: Disk, ball: Disk): boolean {
   if (!defender || !ball) return false;
   const dx = ball.x - defender.x;
@@ -1195,9 +1775,6 @@ export function checkDefenderInterception(defender: Disk, ball: Disk): boolean {
   return dist <= defender.r + ball.r + 2.0;
 }
 
-/**
- * Computes a dotted trajectory forecast showing simulated path with side wall reflections.
- */
 export function calculateTrajectoryForecast(
   startX: number,
   startY: number,
@@ -1205,36 +1782,63 @@ export function calculateTrajectoryForecast(
   vy: number,
   radius = 10,
   maxPoints = 14,
-  dt = 0.025
+  dt = 0.025,
+  spin = 0,
+  isBall = true
 ): { x: number; y: number }[] {
   const points: { x: number; y: number }[] = [];
   let cx = startX;
   let cy = startY;
   let cvx = vx;
   let cvy = vy;
+  let cSpin = spin;
+  const retention = isBall ? WALL_BOUNCE_RETENTION : PLAYER_WALL_BOUNCE_RETENTION;
+  void PITCH_WIDTH;
 
   for (let i = 0; i < maxPoints; i++) {
+    if (isBall && cSpin && Math.abs(cSpin) > 0.04) {
+      const bSpd = Math.hypot(cvx, cvy);
+      if (bSpd > 38) {
+        const perpX = -cvy / bSpd;
+        const perpY = cvx / bSpd;
+        const curveAccel = cSpin * 34 * dt;
+        cvx += perpX * curveAccel;
+        cvy += perpY * curveAccel;
+        const newSpd = Math.hypot(cvx, cvy) || 1;
+        cvx = (cvx / newSpd) * bSpd;
+        cvy = (cvy / newSpd) * bSpd;
+      }
+      cSpin *= Math.exp(-1.85 * dt);
+      if (Math.abs(cSpin) < 0.04) cSpin = 0;
+    }
+
     cx += cvx * dt;
     cy += cvy * dt;
     cvx *= 0.96;
     cvy *= 0.96;
 
-    // Pitch side wall bounce reflection
     if (cx < PITCH_LEFT + radius) {
       cx = PITCH_LEFT + radius;
-      cvx = -cvx * 0.8;
+      cvx = -cvx * retention;
+      cvy *= retention;
     } else if (cx > PITCH_RIGHT - radius) {
       cx = PITCH_RIGHT - radius;
-      cvx = -cvx * 0.8;
+      cvx = -cvx * retention;
+      cvy *= retention;
     }
 
-    // Top/Bottom boundary limit
-    if (cy < PITCH_TOP + radius) {
-      cy = PITCH_TOP + radius;
-      cvy = -cvy * 0.8;
-    } else if (cy > PITCH_BOTTOM - radius) {
-      cy = PITCH_BOTTOM - radius;
-      cvy = -cvy * 0.8;
+    const inGoalMouth =
+      isBall && cx > GOAL_LEFT + POST_RADIUS * 0.5 && cx < GOAL_RIGHT - POST_RADIUS * 0.5;
+    if (!inGoalMouth) {
+      if (cy < PITCH_TOP + radius) {
+        cy = PITCH_TOP + radius;
+        cvy = -cvy * retention;
+        cvx *= retention;
+      } else if (cy > PITCH_BOTTOM - radius) {
+        cy = PITCH_BOTTOM - radius;
+        cvy = -cvy * retention;
+        cvx *= retention;
+      }
     }
 
     points.push({ x: cx, y: cy });
@@ -1253,10 +1857,6 @@ export interface BallImpactPrediction {
   ballTrajectory: { x: number; y: number }[];
 }
 
-/**
- * Predicts whether a flicked player disk along (aimDirX, aimDirY) will hit the ball,
- * and computes the resulting outgoing ball direction vector and bounce trajectory.
- */
 export function predictBallImpactDirection(
   playerDisk: Disk,
   ballDisk: Disk,
@@ -1265,9 +1865,10 @@ export function predictBallImpactDirection(
   pullRatio: number,
   isDirectKickOrPass = false,
   directDirX?: number,
-  directDirY?: number
+  directDirY?: number,
+  spin = 0
 ): BallImpactPrediction {
-  const estBallSpeed = Math.min(MAX_BALL_SPEED, 190 + pullRatio * 460);
+  const estBallSpeed = Math.min(MAX_BALL_SPEED, 220 + pullRatio * 560);
 
   if (isDirectKickOrPass) {
     const bDx = directDirX ?? aimDirX;
@@ -1288,7 +1889,8 @@ export function predictBallImpactDirection(
         uy * estBallSpeed,
         ballDisk.r,
         14,
-        0.028
+        0.028,
+        spin
       ),
     };
   }
@@ -1300,7 +1902,7 @@ export function predictBallImpactDirection(
 
   const proj = dx * aimDirX + dy * aimDirY;
   const perpDistSq = Math.max(0, distToBall * distToBall - proj * proj);
-  const maxReachDist = 130 + pullRatio * 360;
+  const maxReachDist = 140 + pullRatio * 420;
 
   if (proj <= 0 || perpDistSq >= combinedRadius * combinedRadius) {
     return {
@@ -1337,6 +1939,13 @@ export function predictBallImpactDirection(
   const ballDirX = normX / normLen;
   const ballDirY = normY / normLen;
 
+  // Estimate natural off-center Magnus spin if no explicit spin was passed
+  const tangentX = -ballDirY;
+  const tangentY = ballDirX;
+  const offCenter = Math.max(-0.85, Math.min(0.85, aimDirX * tangentX + aimDirY * tangentY));
+  const effectiveSpin =
+    Math.abs(spin) > 0.01 ? spin : Math.abs(offCenter) > 0.05 ? offCenter * 3.4 : 0;
+
   return {
     willHitBall: true,
     impactPlayerX,
@@ -1350,27 +1959,26 @@ export function predictBallImpactDirection(
       ballDirY * estBallSpeed,
       ballDisk.r,
       14,
-      0.028
+      0.028,
+      effectiveSpin
     ),
   };
 }
 
-/**
- * Calculates shot impulse based on pull length and player role.
- */
 export function calculateShotPower(
   pullDistance: number,
   roleId: number,
   diskY: number,
-  teamIndex: number
+  teamIndex: number,
+  activeAbility?: ActiveAbilityId | null
 ): number {
   const clampedPull = Math.min(pullDistance, MAX_PULL_DISTANCE);
-  const baseImpulse = 110 + 710 * Math.pow(clampedPull / MAX_PULL_DISTANCE, 1.30);
+  // +33% stronger shot impulse so full-pull shots from Forvet (#7/#9) & On Numara (#10) challenge the goalkeeper
+  const baseImpulse = 146 + 945 * Math.pow(clampedPull / MAX_PULL_DISTANCE, 1.28);
   const role = ROLES.find((r) => r.id === roleId) || ROLES[4];
 
   let power = baseImpulse * role.powerMultiplier;
 
-  // Forvet: Finishing power bonus in attacking half
   if (role.finishingBonus) {
     const isAttackingHalf =
       teamIndex === 0 ? diskY < CENTER_Y : diskY > CENTER_Y;
@@ -1379,17 +1987,78 @@ export function calculateShotPower(
     }
   }
 
-  // On Numara: Technique finesse bonus
   if (role.precisionBonus) {
     power *= 1.1;
+  }
+
+  if (activeAbility === 'super_shot') {
+    power *= 1.38;
+  } else if (activeAbility === 'curved_pass') {
+    power *= 1.12;
   }
 
   return power;
 }
 
 /**
- * Formats time in seconds to mm:ss format.
+ * Evaluates a playable penalty attempt given target zone (0..4), shot power ratio (0..1),
+ * shooter team rating, and goalkeeper team rating.
  */
+export function resolvePlayablePenaltyAttempt(
+  zoneIndex: number,
+  powerRatio: number,
+  shooterTeamRating = 82,
+  keeperTeamRating = 80,
+  randomRoll = Math.random(),
+  keeperDiveZoneOverride?: number
+): {
+  scored: boolean;
+  keeperDiveZone: number;
+  outcomeReason: 'goal' | 'saved' | 'overbar';
+} {
+  const clampedPower = Math.max(0.15, Math.min(1.0, powerRatio));
+  const keeperDiveZone =
+    keeperDiveZoneOverride !== undefined
+      ? keeperDiveZoneOverride
+      : Math.floor(Math.random() * 5);
+
+  // Overpowered shots (> 0.94) have a chance to hit the crossbar/sky unless team rating is high
+  const ratingAccuracyBonus = (shooterTeamRating - 75) * 0.004;
+  if (clampedPower > 0.94 && randomRoll > 0.78 + ratingAccuracyBonus) {
+    return {
+      scored: false,
+      keeperDiveZone,
+      outcomeReason: 'overbar',
+    };
+  }
+
+  const sameZone = keeperDiveZone === zoneIndex;
+  const adjacentZone = Math.abs(keeperDiveZone - zoneIndex) === 1;
+  const keeperSkill = (keeperTeamRating - shooterTeamRating) * 0.006;
+
+  // High power makes even a guessed corner harder to stop; low power makes adjacent dives saveable
+  let saveProb = 0.08;
+  if (sameZone) {
+    saveProb = Math.max(0.28, Math.min(0.88, 0.78 - (clampedPower - 0.5) * 0.38 + keeperSkill));
+  } else if (adjacentZone) {
+    saveProb = Math.max(0.05, Math.min(0.45, 0.26 - (clampedPower - 0.5) * 0.30 + keeperSkill));
+  }
+
+  if (randomRoll < saveProb) {
+    return {
+      scored: false,
+      keeperDiveZone,
+      outcomeReason: 'saved',
+    };
+  }
+
+  return {
+    scored: true,
+    keeperDiveZone,
+    outcomeReason: 'goal',
+  };
+}
+
 export function formatTimeMMSS(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(s / 60);
@@ -1397,9 +2066,6 @@ export function formatTimeMMSS(seconds: number): string {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
-/**
- * Converts real match seconds to simulated football match minute (0' to 90'+).
- */
 export function formatFootballMatchMinute(
   remainingSeconds: number,
   totalSeconds = MATCH_DURATION_SECONDS,
@@ -1416,9 +2082,6 @@ export function formatFootballMatchMinute(
   return `${Math.max(1, minute)}'`;
 }
 
-/**
- * Evaluates match end conditions.
- */
 export function checkMatchEnd(
   remainingSeconds: number,
   scoreA: number,
@@ -1447,9 +2110,6 @@ export function checkMatchEnd(
   }
 }
 
-/**
- * Evaluates whether the 10-second shot clock has expired.
- */
 export function checkTurnTimeout(
   turnTimer: number,
   phase: string
@@ -1460,9 +2120,6 @@ export function checkTurnTimeout(
   return turnTimer <= 0;
 }
 
-/**
- * Simulates a full penalty shootout between two teams.
- */
 export function simulatePenaltyShootout(teamARating = 80, teamBRating = 80): [number, number] {
   let scoreA = 0;
   let scoreB = 0;

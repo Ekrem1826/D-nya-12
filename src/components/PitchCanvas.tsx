@@ -1,2822 +1,4556 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
-
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
-  WORLD_WIDTH,
-  WORLD_HEIGHT,
+  Team,
+  TacticalFormation,
+  SubstituteOption,
+  ActiveAbilityId,
+  getRolesForTeamSize,
+  getFormationsForTeamSize,
+  getBenchSubOptionsForTeamSize,
+  resolveMatchTeamKits,
+  getFictionalPlayerName,
+  getPlayerEffectiveStats,
+  getStaminaPowerMultiplier,
   PITCH_LEFT,
-  PITCH_TOP,
   PITCH_RIGHT,
+  PITCH_TOP,
   PITCH_BOTTOM,
   CENTER_X,
   CENTER_Y,
   GOAL_LEFT,
   GOAL_RIGHT,
-  PHYSICS_DT,
-  MAX_SUBSTEPS,
-  MAX_PULL_DISTANCE,
-  MATCH_DURATION_SECONDS,
-  EXTRA_TIME_SECONDS,
-  ROLES,
-  FORMATIONS,
-  PLAYERS_PER_TEAM,
-  PLAYER_RADIUS,
-  MAX_BALL_SPEED,
   PASS_CONTACT_RADIUS,
   PASS_MAX_DISTANCE,
-  DEFENDER_CHASE_SPEEDS,
-  Team,
-  PlayerRole,
+  MAX_PULL_DISTANCE,
   SHOT_CLOCK_SECONDS,
-} from '../game/constants.ts';
+  MATCH_DURATION_SECONDS,
+  EXTRA_TIME_SECONDS,
+  PHYSICS_DT,
+  MAX_SUBSTEPS,
+} from '../game/constants';
 import {
   Disk,
-  ShotActionType,
+  TurnMode,
   ShotTrackingContext,
+  PenaltyBoxViolatorMove,
   resetDisks,
+  setupPenaltyKickDisks,
   physicsStep,
   areDisksMoving,
   calculateShotPower,
-  formatTimeMMSS,
-  formatFootballMatchMinute,
-  checkMatchEnd,
-  checkPassSuccess,
-  findClosestDefendersToBall,
-  findClosestPlayerToBall,
-  findValidPassTarget,
-  canPlayerControlBall,
-  TurnMode,
-  isPlayerSelectable,
-  distancePointToSegment,
-  stepDefenderClosing,
-  checkDefenderInterception,
   calculateTrajectoryForecast,
   predictBallImpactDirection,
-  checkTurnTimeout,
-} from '../game/rules.ts';
-import { computeAIDecision, run30MatchAutotest, AutotestSummaryReport } from '../game/autotest.ts';
-import { sound } from '../game/sound.ts';
-import { haptics } from '../game/haptics.ts';
-import { loadSettings, saveSettings, subscribeSettings } from '../game/settings.ts';
-import { TacticsModal } from './TacticsModal.tsx';
-import { PauseModal } from './PauseModal.tsx';
-import { TeamFlag } from './TeamFlag.tsx';
-import { Volume2, VolumeX, Pause, Play, Info, Trophy, Activity, Bug, Timer, Crosshair } from 'lucide-react';
+  findValidPassTarget,
+  checkPassSuccess,
+  findClosestPlayerToBall,
+  canPlayerControlBall,
+  isBallNearWallOrCorner,
+  nudgeStuckWallBall,
+  saveOutfieldSafePositions,
+  collectPenaltyBoxViolators,
+  formatFootballMatchMinute,
+  checkMatchEnd,
+} from '../game/rules';
+import { computeAIDecision } from '../game/autotest';
+import { sound } from '../game/sound';
+import { haptics } from '../game/haptics';
+import {
+  GameSettings,
+  MatchDurationMinutesOption,
+  loadSettings,
+  saveSettings,
+} from '../game/settings';
+import { STRINGS } from '../strings';
+import { PauseModal } from './PauseModal';
+import { SubstitutionModal, PlayerMatchSlot } from './SubstitutionModal';
+import { MatchSummaryModal, MatchStats, GoalRecord } from './MatchSummaryModal';
+import { Pitch3DScene, AimVisualState } from './Pitch3DScene';
+import { TeamFlag } from './TeamFlag';
+import {
+  Volume2,
+  VolumeX,
+  Pause,
+  Camera,
+  Users,
+  Target,
+  HelpCircle,
+  FastForward,
+  X,
+} from 'lucide-react';
+
+export type { GoalRecord, MatchStats };
 
 interface PitchCanvasProps {
-  teamA: Team; // User's team (or Player 1)
-  teamB: Team; // Opponent's team (or Player 2)
-  isKnockout: boolean;
+  myTeam: Team;
+  oppTeam: Team;
+  myFormation: TacticalFormation;
+  oppFormation: TacticalFormation;
   roundLabel: string;
-  difficulty: number; // 0: Easy, 1: Normal, 2: Hard
-  initialUserFormationId?: string;
+  isGroupStage?: boolean;
+  passMode?: boolean;
+  showTrajectory?: boolean;
+  difficulty?: number; // 0: Kolay, 1: Normal, 2: Zor
+  playersPerTeam?: 5 | 6 | 7 | 8;
+  matchDurationMinutes?: MatchDurationMinutesOption;
   isTwoPlayer?: boolean;
-  onMatchFinish: (result: { scoreA: number; scoreB: number; penalties?: [number, number] }) => void;
-  onQuitToTournament: () => void;
+  isFreeKickMode?: boolean;
+  onMatchEnd: (
+    myScore: number,
+    oppScore: number,
+    stats?: MatchStats,
+    penaltyScore?: [number, number]
+  ) => void;
+  onForfeit: () => void;
+  onChangeFormation?: (newFormationIndex: number) => void;
 }
 
-interface Particle {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  size: number;
-  rotation: number;
-  rotSpeed: number;
-  life: number;
-  color: string;
+type MatchPhase =
+  | 'aim'
+  | 'move'
+  | 'bot_thinking'
+  | 'bot_aiming'
+  | 'goal_pause'
+  | 'halftime_pause'
+  | 'extratime_pause'
+  | 'penalty_aim'
+  | 'penalty_move'
+  | 'penalty_result'
+  | 'summary'
+  | 'ended';
+
+interface ReplaySnapshot {
+  disks: Disk[];
 }
+
+interface PenaltyLockedShot {
+  aimDirX: number;
+  aimDirY: number;
+  pullDist: number;
+  spin: number;
+}
+
+interface PenaltyShootoutState {
+  active: boolean;
+  round: number;
+  kickingTeam: 0 | 1;
+  myPenScore: number;
+  oppPenScore: number;
+  historyA: ('goal' | 'miss')[];
+  historyB: ('goal' | 'miss')[];
+  lastResultText: string;
+  stage: 'shooter_aim' | 'keeper_choice' | 'moving';
+  lockedShot?: PenaltyLockedShot | null;
+}
+
+function createInitialSlots(teamId: number, teamSize: number): PlayerMatchSlot[] {
+  const roles = getRolesForTeamSize(teamSize);
+  return roles.map((r, idx) => ({
+    name: getFictionalPlayerName(teamId, idx),
+    number: r.number,
+    shortName: r.shortName,
+    roleTitle: r.name,
+    stamina: 100,
+    goals: 0,
+    passes: 0,
+    saves: 0,
+  }));
+}
+
+/**
+ * Clamps any drag aim direction during penalty kicks so the ball is always launched
+ * toward the top goal mouth area and can never be accidentally shot backward.
+ */
+function clampPenaltyAimDirection(
+  rawDirX: number,
+  rawDirY: number,
+  ballX: number,
+  ballY: number
+): { aimDirX: number; aimDirY: number } {
+  const safeDy = rawDirY > -0.2 ? -Math.max(0.55, Math.abs(rawDirY)) : rawDirY;
+  const distToGoalLine = Math.max(40, ballY - PITCH_TOP);
+  const t = distToGoalLine / Math.max(0.25, -safeDy);
+  const projectedGoalX = ballX + rawDirX * t;
+  const clampedGoalX = Math.max(GOAL_LEFT - 14, Math.min(GOAL_RIGHT + 14, projectedGoalX));
+  const dx = clampedGoalX - ballX;
+  const dy = PITCH_TOP - ballY;
+  const len = Math.hypot(dx, dy) || 1;
+  return {
+    aimDirX: dx / len,
+    aimDirY: dy / len,
+  };
+}
+
+interface FreeKickScenario {
+  ballX: number;
+  ballY: number;
+  wallCount: 2 | 3;
+  targetX: number;
+  targetZHeight: number;
+  label: string;
+}
+
+const FREE_KICK_HIGHSCORE_KEY = 'fiske_futbol_freekick_highscore_v1';
+
+const FREE_KICK_SCENARIOS: FreeKickScenario[] = [
+  { ballX: CENTER_X, ballY: PITCH_TOP + 175, wallCount: 2, targetX: GOAL_RIGHT - 22, targetZHeight: 23, label: 'Ceza Yayından Sağ 90' },
+  { ballX: CENTER_X - 95, ballY: PITCH_TOP + 185, wallCount: 2, targetX: GOAL_LEFT + 22, targetZHeight: 23, label: 'Sol İç Koridor Yakın 90' },
+  { ballX: CENTER_X + 95, ballY: PITCH_TOP + 185, wallCount: 2, targetX: GOAL_RIGHT - 22, targetZHeight: 14, label: 'Sağ İç Koridor Alt Köşe' },
+  { ballX: CENTER_X - 45, ballY: PITCH_TOP + 220, wallCount: 3, targetX: GOAL_RIGHT - 20, targetZHeight: 24, label: 'Uzak Mesafe Ters 90' },
+  { ballX: CENTER_X + 50, ballY: PITCH_TOP + 215, wallCount: 3, targetX: GOAL_LEFT + 20, targetZHeight: 24, label: 'Sağ Çaprazdan Sol 90' },
+  { ballX: CENTER_X - 130, ballY: PITCH_TOP + 165, wallCount: 2, targetX: GOAL_RIGHT - 22, targetZHeight: 22, label: 'Sol Kanat Kavisli Köşe' },
+  { ballX: CENTER_X + 130, ballY: PITCH_TOP + 165, wallCount: 2, targetX: GOAL_LEFT + 22, targetZHeight: 22, label: 'Sağ Kanat Falsolu Köşe' },
+  { ballX: CENTER_X, ballY: PITCH_TOP + 245, wallCount: 3, targetX: GOAL_LEFT + 21, targetZHeight: 24, label: '30 Metre Merkez Sol 90' },
+  { ballX: CENTER_X - 75, ballY: PITCH_TOP + 210, wallCount: 3, targetX: GOAL_LEFT + 20, targetZHeight: 14, label: 'Baraj Yanından Alt Köşe' },
+  { ballX: CENTER_X, ballY: PITCH_TOP + 195, wallCount: 3, targetX: GOAL_RIGHT - 19, targetZHeight: 25, label: 'Final Atışı: Tam 90!' },
+];
 
 export const PitchCanvas: React.FC<PitchCanvasProps> = ({
-  teamA,
-  teamB,
-  isKnockout,
+  myTeam,
+  oppTeam,
+  myFormation,
+  oppFormation,
   roundLabel,
-  difficulty,
-  initialUserFormationId = 'classic',
+  isGroupStage = false,
+  passMode = true,
+  showTrajectory = true,
+  difficulty = 1,
+  playersPerTeam,
+  matchDurationMinutes,
   isTwoPlayer = false,
-  onMatchFinish,
-  onQuitToTournament,
+  isFreeKickMode = false,
+  onMatchEnd,
+  onForfeit,
+  onChangeFormation,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastSecRef = useRef<number>(MATCH_DURATION_SECONDS);
+  const mount3DRef = useRef<HTMLDivElement | null>(null);
+  const scene3DRef = useRef<Pitch3DScene | null>(null);
 
-  // Formations
-  const [userFormationId] = useState<string>(initialUserFormationId);
-  const botFormationId = teamB.preferredFormationId || 'classic';
+  const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
+  const teamSize = (playersPerTeam ?? settings.playersPerTeam ?? 8) as 5 | 6 | 7 | 8;
+  const teamSizeRef = useRef<5 | 6 | 7 | 8>(teamSize);
+  teamSizeRef.current = teamSize;
 
-  const userFormation = FORMATIONS.find((f) => f.id === userFormationId) || FORMATIONS[0];
-  const botFormation = FORMATIONS.find((f) => f.id === botFormationId) || FORMATIONS[0];
+  const activeDurationMinutes = (matchDurationMinutes ??
+    settings.matchDurationMinutes ??
+    3) as MatchDurationMinutesOption;
+  const totalMatchSeconds = activeDurationMinutes * 60;
+  const totalMatchSecondsRef = useRef<number>(totalMatchSeconds);
+  totalMatchSecondsRef.current = totalMatchSeconds;
+  const extraTimeSeconds = Math.max(30, Math.round(totalMatchSeconds * 0.25));
+  const extraTimeSecondsRef = useRef<number>(extraTimeSeconds);
+  extraTimeSecondsRef.current = extraTimeSeconds;
 
-  // Match states
+  const isTwoPlayerRef = useRef<boolean>(isTwoPlayer);
+  isTwoPlayerRef.current = isTwoPlayer;
+  const isFreeKickModeRef = useRef<boolean>(isFreeKickMode);
+  isFreeKickModeRef.current = isFreeKickMode;
+
+  const resolvedKits = useMemo(() => resolveMatchTeamKits(myTeam, oppTeam), [myTeam, oppTeam]);
+  const teamFormations = useMemo(() => getFormationsForTeamSize(teamSize), [teamSize]);
+  const benchSubOptions = useMemo(() => getBenchSubOptionsForTeamSize(teamSize), [teamSize]);
+
   const [score, setScore] = useState<[number, number]>([0, 0]);
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(MATCH_DURATION_SECONDS);
+  const [turn, setTurn] = useState<0 | 1>(0);
+  const [turnTimeLeft, setTurnTimeLeft] = useState<number>(SHOT_CLOCK_SECONDS);
+  const [matchTimeLeft, setMatchTimeLeft] = useState<number>(totalMatchSeconds);
+  const [goalBanner, setGoalBanner] = useState<{
+    teamName: string;
+    teamFlag: string;
+    color: string;
+    scorerName: string;
+    jerseyNumber: number;
+    minute: string;
+    stage: 'replay' | 'celebration';
+  } | null>(null);
+  const [passBanner, setPassBanner] = useState<string | null>(null);
+  const [extraTimeBanner, setExtraTimeBanner] = useState<boolean>(false);
   const [isExtraTime, setIsExtraTime] = useState<boolean>(false);
-  const [currentTurn, setCurrentTurn] = useState<number>(0); // 0: User, 1: Bot
-  const [selectedPlayerIndex, setSelectedPlayerIndex] = useState<number>(PLAYERS_PER_TEAM - 1); // default to Forvet
-  const [statusMessage, setStatusMessage] = useState<string>('Sıra sende. Oyuncunu çek ve fırlat!');
-  const [isPaused, setIsPaused] = useState<boolean>(false);
-  const [isMuted, setIsMuted] = useState<boolean>(sound.isMuted);
-  const [aimGuideEnabled, setAimGuideEnabled] = useState<boolean>(() => loadSettings().aimGuideEnabled);
+  const [showHalftimeModal, setShowHalftimeModal] = useState<boolean>(false);
+  const [statusMessage, setStatusMessage] = useState<string>(
+    'Oyuncu seçin veya sürükleyip nişan alın'
+  );
+  const [selectedPlayerIdx, setSelectedPlayerIdx] = useState<number>(teamSize - 1);
+  const [currentFormation, setCurrentFormation] = useState<TacticalFormation>(() => {
+    const forms = getFormationsForTeamSize(teamSize);
+    return forms.find((f) => f.id === myFormation.id) || forms[0];
+  });
+  const [currentOppFormation, setCurrentOppFormation] = useState<TacticalFormation>(() => {
+    const forms = getFormationsForTeamSize(teamSize);
+    return forms.find((f) => f.id === oppFormation.id) || forms[0];
+  });
+  const [pendingFormation, setPendingFormation] = useState<TacticalFormation | null>(null);
+  const [pendingOppFormation, setPendingOppFormation] = useState<TacticalFormation | null>(null);
+  const pendingFormationRef = useRef<TacticalFormation | null>(null);
+  const pendingOppFormationRef = useRef<TacticalFormation | null>(null);
+
   const [showTacticsModal, setShowTacticsModal] = useState<boolean>(false);
-  const [turnMode, setTurnMode] = useState<TurnMode>('FREE_CHOICE');
-  const [passReceiverPlayerIndex, setPassReceiverPlayerIndex] = useState<number | null>(null);
-  const [turnTimerDisplay, setTurnTimerDisplay] = useState<number>(SHOT_CLOCK_SECONDS);
-  const lastTurnTimerSecRef = useRef<number>(SHOT_CLOCK_SECONDS);
-  const [goalBanner, setGoalBanner] = useState<string | null>(null);
-  const [passBanner, setPassBanner] = useState<{
-    text: string;
-    type?: 'pass' | 'turnover' | 'shot' | 'alert' | 'goal';
+  const [showSubModal, setShowSubModal] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [showTutorialModal, setShowTutorialModal] = useState<boolean>(() => {
+    const s = loadSettings();
+    const isAuto =
+      typeof window !== 'undefined' && window.location.search.includes('autostart=1');
+    return !s.tutorialSeen && !isAuto && !isFreeKickMode;
+  });
+  const [showMiniRingLegend, setShowMiniRingLegend] = useState<boolean>(
+    () => !loadSettings().tutorialSeen && !isFreeKickMode
+  );
+  const [summaryData, setSummaryData] = useState<{
+    myScore: number;
+    oppScore: number;
+    stats: MatchStats;
+    penaltyScore?: [number, number];
   } | null>(null);
 
-  // Automated headless test report (?autotest=1)
-  const [autotestReport, setAutotestReport] = useState<AutotestSummaryReport | null>(null);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.location.search.includes('autotest=1')) {
-      const report = run30MatchAutotest(true);
-      setAutotestReport(report);
+  // "🎯 Frikik & Hedef" (10-Shot Free Kick Training Mode) State
+  const [freeKickShotIdx, setFreeKickShotIdx] = useState<number>(0); // 0..9
+  const [freeKickScore, setFreeKickScore] = useState<number>(0);
+  const [freeKickStreak, setFreeKickStreak] = useState<number>(0);
+  const [freeKickGoals, setFreeKickGoals] = useState<number>(0);
+  const [freeKickTargetHits, setFreeKickTargetHits] = useState<number>(0);
+  const [freeKickCurve, setFreeKickCurve] = useState<'left' | 'straight' | 'right'>('straight');
+  const [freeKickHighScore, setFreeKickHighScore] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(FREE_KICK_HIGHSCORE_KEY);
+      const parsed = saved ? parseInt(saved, 10) : 0;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } catch {
+      return 0;
     }
-  }, []);
+  });
+  const [freeKickNewRecord, setFreeKickNewRecord] = useState<boolean>(false);
+  const [freeKickSummaryOpen, setFreeKickSummaryOpen] = useState<boolean>(false);
 
-  // Diagnostic Mode state & refs
-  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
-  const [diagnosticData, setDiagnosticData] = useState<{
-    fps: number;
-    frameDeltaMs: number;
-    rAFRunning: boolean;
-    rAFCount: number;
-    substepsThisFrame: number;
-    physicsAccumulatorMs: number;
-    ballPos: { x: number; y: number };
-    ballSpeed: number;
-    phase: string;
-    turn: number;
-    lastError: string | null;
-    heartbeatTicks: number;
+  const freeKickShotIdxRef = useRef<number>(0);
+  freeKickShotIdxRef.current = freeKickShotIdx;
+  const freeKickScoreRef = useRef<number>(0);
+  freeKickScoreRef.current = freeKickScore;
+  const freeKickStreakRef = useRef<number>(0);
+  freeKickStreakRef.current = freeKickStreak;
+  const freeKickGoalsRef = useRef<number>(0);
+  freeKickGoalsRef.current = freeKickGoals;
+  const freeKickTargetHitsRef = useRef<number>(0);
+  freeKickTargetHitsRef.current = freeKickTargetHits;
+  const freeKickCurveRef = useRef<'left' | 'straight' | 'right'>('straight');
+  freeKickCurveRef.current = freeKickCurve;
+  const freeKickHighScoreRef = useRef<number>(freeKickHighScore);
+  freeKickHighScoreRef.current = freeKickHighScore;
+  const freeKickAttemptMetaRef = useRef<{
+    postHit: boolean;
+    targetHit: boolean;
+    moveElapsed: number;
+    resolving: boolean;
   }>({
-    fps: 60,
-    frameDeltaMs: 16.6,
-    rAFRunning: true,
-    rAFCount: 0,
-    substepsThisFrame: 0,
-    physicsAccumulatorMs: 0,
-    ballPos: { x: CENTER_X, y: CENTER_Y },
-    ballSpeed: 0,
-    phase: 'aim',
-    turn: 0,
-    lastError: null,
-    heartbeatTicks: 0,
+    postHit: false,
+    targetHit: false,
+    moveElapsed: 0,
+    resolving: false,
   });
 
-  const physicsAccumulatorRef = useRef<number>(0);
-  const lastTimeRef = useRef<number>(performance.now());
-  const rAFCountRef = useRef<number>(0);
-  const animIdRef = useRef<number>(0);
-  const lastHeartbeatTimeRef = useRef<number>(performance.now());
-  const heartbeatTicksRef = useRef<number>(0);
-  const fpsSmoothingRef = useRef<number>(60);
-  const lastDiagSyncRef = useRef<number>(0);
-  const lastErrorRef = useRef<string | null>(null);
-  const isRafActiveRef = useRef<boolean>(true);
+  // Player slots state (fictional names, stamina, individual stats, substitutions)
+  const [mySlots, setMySlots] = useState<PlayerMatchSlot[]>(() =>
+    createInitialSlots(myTeam.id, teamSize)
+  );
+  const [oppSlots, setOppSlots] = useState<PlayerMatchSlot[]>(() =>
+    createInitialSlots(oppTeam.id, teamSize)
+  );
+  const mySlotsRef = useRef<PlayerMatchSlot[]>(mySlots);
+  const oppSlotsRef = useRef<PlayerMatchSlot[]>(oppSlots);
+  mySlotsRef.current = mySlots;
+  oppSlotsRef.current = oppSlots;
 
-  // Penalty shootout state
-  const [penaltyState, setPenaltyState] = useState<{
-    active: boolean;
-    scores: [number, number];
-    history: [number[], number[]];
-    isUserTurn: boolean;
-    message: string;
-    isFinished: boolean;
-  } | null>(null);
+  // Equal substitution states for both Team 0 and Team 1 (for 2-Player mode & Hard AI)
+  const [subsRemaining, setSubsRemaining] = useState<number>(3);
+  const [usedSubIds, setUsedSubIds] = useState<number[]>([]);
+  const [subsRemainingB, setSubsRemainingB] = useState<number>(3);
+  const [usedSubIdsB, setUsedSubIdsB] = useState<number[]>([]);
+  const subsRemainingBRef = useRef<number>(subsRemainingB);
+  subsRemainingBRef.current = subsRemainingB;
+  const usedSubIdsBRef = useRef<number[]>(usedSubIdsB);
+  usedSubIdsBRef.current = usedSubIdsB;
+  const [subOutSlotIdx, setSubOutSlotIdx] = useState<number>(Math.max(1, teamSize - 2));
 
-  // Contrasting kit colors calculation
-  const getContrastingTeamColors = () => {
-    const parseRgb = (hex: string) => [
-      parseInt(hex.slice(1, 3), 16) || 0,
-      parseInt(hex.slice(3, 5), 16) || 0,
-      parseInt(hex.slice(5, 7), 16) || 0,
-    ];
-    const c1 = parseRgb(teamA.c);
-    const c2 = parseRgb(teamB.c);
-    const dist = Math.hypot(c1[0] - c2[0], c1[1] - c2[1], c1[2] - c2[2]);
+  // Refs to avoid per-frame React re-renders for match & shot clock timers
+  const lastDisplayedMatchTimeRef = useRef<number>(totalMatchSeconds);
+  const lastDisplayedTurnTimeRef = useRef<number>(SHOT_CLOCK_SECONDS);
 
-    if (dist < 130) {
-      const awayOptions = ['#ffffff', '#2563eb', '#f59e0b', '#18181b'];
-      for (const opt of awayOptions) {
-        const co = parseRgb(opt);
-        if (Math.hypot(c1[0] - co[0], c1[1] - co[1], c1[2] - co[2]) > 140) {
-          return { colorA: teamA.c, colorB: opt };
+  // Once-Per-Match Active Abilities (C.9 — super_shot & curved_pass only; goalkeeper has no ability)
+  const [usedAbilities, setUsedAbilities] = useState<
+    Record<0 | 1, Record<ActiveAbilityId, boolean>>
+  >({
+    0: { super_shot: false, curved_pass: false },
+    1: { super_shot: false, curved_pass: false },
+  });
+  const [armedAbility, setArmedAbility] = useState<ActiveAbilityId | null>(null);
+
+  const usedAbilitiesRef = useRef(usedAbilities);
+  usedAbilitiesRef.current = usedAbilities;
+  const armedAbilityRef = useRef<ActiveAbilityId | null>(armedAbility);
+  armedAbilityRef.current = armedAbility;
+
+  // 3D Physics Penalty Shootout State
+  const [penaltyState, setPenaltyState] = useState<PenaltyShootoutState | null>(null);
+  const penaltyStateRef = useRef<PenaltyShootoutState | null>(null);
+  penaltyStateRef.current = penaltyState;
+
+  const isPausedRef = useRef(false);
+  isPausedRef.current =
+    isPaused ||
+    showTutorialModal ||
+    showSubModal ||
+    showTacticsModal ||
+    showHalftimeModal ||
+    freeKickSummaryOpen;
+
+  // Screen Wake Lock API: Prevent screen dimming/sleep during active match on Android/mobile WebView
+  useEffect(() => {
+    let wakeLockSentinel: { release: () => Promise<void> } | null = null;
+    let isMounted = true;
+
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (isMounted && nav.wakeLock && document.visibilityState === 'visible') {
+          wakeLockSentinel = await nav.wakeLock.request('screen');
         }
+      } catch {
+        // Silently ignore wakeLock permission or unsupported browser errors
       }
-    }
-    return { colorA: teamA.c, colorB: teamB.c };
+    };
+
+    requestWakeLock();
+
+    const handleVis = () => {
+      if (document.visibilityState === 'visible') {
+        requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVis);
+
+    return () => {
+      isMounted = false;
+      document.removeEventListener('visibilitychange', handleVis);
+      if (wakeLockSentinel) {
+        wakeLockSentinel.release().catch(() => {});
+        wakeLockSentinel = null;
+      }
+    };
+  }, []);
+
+  // Android / Browser Hardware Back Button (popstate) Modal Stack & Pause Protection
+  const modalStackStateRef = useRef({
+    showTutorialModal,
+    showSubModal,
+    showTacticsModal,
+    isPaused,
+  });
+  modalStackStateRef.current = {
+    showTutorialModal,
+    showSubModal,
+    showTacticsModal,
+    isPaused,
   };
 
-  const { colorA, colorB } = getContrastingTeamColors();
-  const activeRole: PlayerRole = ROLES[selectedPlayerIndex] || ROLES[0];
+  useEffect(() => {
+    try {
+      window.history.pushState({ fiskeMatchGuard: true }, '');
+    } catch {
+      // Ignore history API errors in sandboxed iframes
+    }
 
-  // Authoritative match state ref
-  const gameStateRef = useRef({
-    disks: resetDisks(userFormation.positions, botFormation.positions),
-    phase: 'aim' as 'aim' | 'move' | 'bot_thinking' | 'bot_aiming' | 'goal_pause' | 'end',
+    const handlePopState = () => {
+      const st = modalStackStateRef.current;
+      if (st.showTutorialModal) {
+        setShowTutorialModal(false);
+      } else if (st.showSubModal) {
+        setShowSubModal(false);
+      } else if (st.showTacticsModal) {
+        setShowTacticsModal(false);
+      } else if (st.isPaused) {
+        setIsPaused(false);
+      } else {
+        setIsPaused(true);
+      }
+
+      try {
+        window.history.pushState({ fiskeMatchGuard: true }, '');
+      } catch {
+        // Ignore history API errors
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, []);
+
+  // Refs for runtime state so the main physics loop useEffect never restarts mid-match
+  const selectedPlayerIdxRef = useRef<number>(selectedPlayerIdx);
+  selectedPlayerIdxRef.current = selectedPlayerIdx;
+  const userManuallySelectedRef = useRef<boolean>(false);
+
+  const currentFormationRef = useRef<TacticalFormation>(currentFormation);
+  currentFormationRef.current = currentFormation;
+  const oppFormationRef = useRef<TacticalFormation>(currentOppFormation);
+  oppFormationRef.current = currentOppFormation;
+  const passModeRef = useRef<boolean>(passMode);
+  passModeRef.current = passMode;
+  const showTrajectoryRef = useRef<boolean>(showTrajectory);
+  showTrajectoryRef.current = showTrajectory;
+  const difficultyRef = useRef<number>(difficulty);
+  difficultyRef.current = difficulty;
+  const isGroupStageRef = useRef<boolean>(isGroupStage);
+  isGroupStageRef.current = isGroupStage;
+  const isExtraTimeRef = useRef<boolean>(isExtraTime);
+  isExtraTimeRef.current = isExtraTime;
+  const settingsRef = useRef<GameSettings>(settings);
+  settingsRef.current = settings;
+
+  const updateSelectedPlayer = useCallback((idx: number, manual: boolean) => {
+    const safeIdx = Math.max(0, Math.min(teamSizeRef.current - 1, idx));
+    userManuallySelectedRef.current = manual;
+    selectedPlayerIdxRef.current = safeIdx;
+    setSelectedPlayerIdx(safeIdx);
+  }, []);
+
+  // Replay circular buffer for 3.0s Slow-Motion Goal Replay (180 frames at 60fps)
+  const replayBufferRef = useRef<ReplaySnapshot[]>([]);
+  const goalReplayFramesRef = useRef<ReplaySnapshot[]>([]);
+  const goalScorerDiskIdxRef = useRef<number | null>(null);
+
+  // Pinch-zoom gesture state
+  const pinchStartDistRef = useRef<number | null>(null);
+  const pinchStartZoomRef = useRef<number>(1.0);
+  const [zoomIndicator, setZoomIndicator] = useState<number | null>(null);
+  const [dragCancelUi, setDragCancelUi] = useState<{
+    active: boolean;
+    inCancelZone: boolean;
+  }>({ active: false, inCancelZone: false });
+
+  useEffect(() => {
+    const forms = getFormationsForTeamSize(teamSize);
+    const matched = forms.find((f) => f.id === myFormation.id) || forms[0];
+    setCurrentFormation(matched);
+    currentFormationRef.current = matched;
+    const oppMatched = forms.find((f) => f.id === oppFormation.id) || forms[0];
+    setCurrentOppFormation(oppMatched);
+    oppFormationRef.current = oppMatched;
+  }, [myFormation, oppFormation, teamSize]);
+
+  const handleUpdateSettings = useCallback((partial: Partial<GameSettings>) => {
+    const updated = saveSettings(partial);
+    setSettings(updated);
+    sound.isMuted = !updated.soundEnabled;
+    sound.isMusicMuted = !updated.musicEnabled;
+    if (updated.musicEnabled) {
+      sound.startAmbience();
+    } else {
+      sound.stopAmbience();
+    }
+  }, []);
+
+  const cycleCameraMode = useCallback(() => {
+    const order: GameSettings['cameraMode'][] = [
+      'tactical',
+      'broadcast',
+      'follow',
+      'action',
+      'topdown',
+      'turntable',
+    ];
+    const nextIdx = (order.indexOf(settings.cameraMode) + 1) % order.length;
+    const nextMode = order[nextIdx];
+    handleUpdateSettings({ cameraMode: nextMode });
+    const labelMap: Record<GameSettings['cameraMode'], string> = {
+      tactical: '🎥 Kamera: Taktik (Tam Saha)',
+      broadcast: '🎥 Kamera: TV Yayın Açısı',
+      follow: '🎥 Kamera: Top Takibi',
+      action: '🎥 Kamera: Yakın Aksiyon',
+      topdown: '🎥 Kamera: Kuşbakışı (2B Taktik)',
+      turntable: '🎥 Kamera: Tur Dönüşü (2 Kişilik 180°)',
+    };
+    setPassBanner(labelMap[nextMode]);
+    setTimeout(() => setPassBanner(null), 1500);
+  }, [settings.cameraMode, handleUpdateSettings]);
+
+  const dismissTutorial = useCallback(() => {
+    setShowTutorialModal(false);
+    handleUpdateSettings({ tutorialSeen: true });
+  }, [handleUpdateSettings]);
+
+  const gameRef = useRef<{
+    disks: Disk[];
+    phase: MatchPhase;
+    turn: 0 | 1;
+    turnMode: TurnMode;
+    passReceiverPlayerIndex: number | null;
+    extraShotGrantedThisTurn: boolean;
+    turnTimer: number;
+    matchTimer: number;
+    score: [number, number];
+    isDragging: boolean;
+    dragStartX: number;
+    dragStartY: number;
+    dragStartClientX: number;
+    dragStartClientY: number;
+    dragCurrentX: number;
+    dragCurrentY: number;
+    waitTimer: number;
+    activeShotContext: ShotTrackingContext | null;
+    shotResolved: boolean;
+    lastScoringTeam: number | null; // 1 (Team 0 scored) or 2 (Team 1 scored)
+    lastScorerDiskIdx: number;
+    halftimeTriggered: boolean;
+    extraTimeTriggered: boolean;
+    closingDefenderIndices: number[];
+    cameraShake: number;
+    wallStuckTimer: number;
+    wallStuckAnchorX: number;
+    wallStuckAnchorY: number;
+    gkStuckTimer: number;
+    penaltyBotShotTimer: number;
+    penaltyMoveElapsed: number;
+    physicsAccumulator: number;
+    replaySampleAccumulator: number;
+    hitstopTimer: number;
+    penaltyBoxReturnAnim: {
+      active: boolean;
+      elapsed: number;
+      duration: number;
+      moves: PenaltyBoxViolatorMove[];
+    } | null;
+    botDecision: ReturnType<typeof computeAIDecision> | null;
+    stats: MatchStats;
+  }>({
+    disks: [],
+    phase: 'aim',
     turn: 0,
-    turnMode: 'FREE_CHOICE' as TurnMode,
-    passReceiverPlayerIndex: null as number | null,
-    remainingActionsInTurn: 1, // Single centralized turn/attempt counter
+    turnMode: 'FREE_CHOICE',
+    passReceiverPlayerIndex: null,
     extraShotGrantedThisTurn: false,
-    shotResolved: true,
-    activeShotContext: null as ShotTrackingContext | null,
-    lastAimTargetTeammateDiskIdx: -1,
-    ballEnteredTargetCaptureZone: false,
-    moveElapsedSeconds: 0,
-    waitTimer: 0,
     turnTimer: SHOT_CLOCK_SECONDS,
-    selectedPlayer: PLAYERS_PER_TEAM - 1,
-    lastShooterPlayer: PLAYERS_PER_TEAM - 1,
-    lastShootingTeam: 0,
-    remainingSeconds: MATCH_DURATION_SECONDS,
-    isExtraTime: false,
-    halfTimeAnnounced: false,
-    lastMinuteAnnounced: false,
-    score: [0, 0] as [number, number],
-    isPaused: false,
-    particles: [] as Particle[],
-    shake: 0,
-    passHighlightIndex: -1,
-    closingDefenderIndices: [] as number[],
-    passTargetTeammateIdx: -1,
-    passEnabled: loadSettings().passEnabled,
-    aimGuideEnabled: loadSettings().aimGuideEnabled,
-    botAim: null as {
-      diskIdx: number;
-      vx: number;
-      vy: number;
-      powerRatio: number;
-      angle: number;
-      timer: number;
-      targetTeammateIdx?: number;
-      shotType?: ShotActionType;
-      trajPoints?: { x: number; y: number }[];
-    } | null,
-    possessionPulse: null as {
-      diskIdx: number;
-      timer: number;
-      color: string;
-    } | null,
-    tacticalHint: null as string | null,
-    drag: null as {
-      playerIdx: number;
-      startX: number;
-      startY: number;
-      currX: number;
-      currY: number;
-    } | null,
+    matchTimer: totalMatchSeconds,
+    score: [0, 0],
+    isDragging: false,
+    dragStartX: CENTER_X,
+    dragStartY: CENTER_Y,
+    dragStartClientX: 0,
+    dragStartClientY: 0,
+    dragCurrentX: CENTER_X,
+    dragCurrentY: CENTER_Y,
+    waitTimer: 0,
+    activeShotContext: null,
+    shotResolved: false,
+    lastScoringTeam: null,
+    lastScorerDiskIdx: teamSize - 1,
+    halftimeTriggered: false,
+    extraTimeTriggered: false,
+    closingDefenderIndices: [],
+    cameraShake: 0,
+    wallStuckTimer: 0,
+    wallStuckAnchorX: CENTER_X,
+    wallStuckAnchorY: CENTER_Y,
+    gkStuckTimer: 0,
+    penaltyBotShotTimer: 0,
+    penaltyMoveElapsed: 0,
+    physicsAccumulator: 0,
+    replaySampleAccumulator: 0,
+    hitstopTimer: 0,
+    penaltyBoxReturnAnim: null,
+    botDecision: null,
+    stats: {
+      shotsA: 0,
+      shotsB: 0,
+      passesA: 0,
+      passesB: 0,
+      savesA: 0,
+      savesB: 0,
+      possessionA: 1,
+      possessionB: 1,
+      goalsList: [],
+      mvpName: '',
+      mvpTeamName: '',
+      mvpReason: '',
+    },
   });
 
-  // Dev-only ?autotest=1 runner (completely disabled in production builds)
-  useEffect(() => {
-    if (!import.meta.env.PROD && typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autotest') === '1') {
-        const report = run30MatchAutotest(true);
-        (window as unknown as Record<string, unknown>).__AUTOTEST_REPORT__ = report;
-      }
+  // Auto-select closest player to the ball for the active turn
+  const selectClosestPlayer = useCallback(() => {
+    const g = gameRef.current;
+    const activeTeam = g.turn;
+    const closest = findClosestPlayerToBall(g.disks, activeTeam);
+    const idx = closest ? closest.playerIndex : teamSizeRef.current - 1;
+    updateSelectedPlayer(idx, false);
+    const slots = activeTeam === 0 ? mySlotsRef.current : oppSlotsRef.current;
+    const slot = slots[idx];
+    if (slot) {
+      setStatusMessage(`🎯 En yakın oyuncu seçildi: ${slot.number} ${slot.name}`);
     }
-  }, []);
+    sound.playSelection();
+    haptics.vibrateTap();
+  }, [updateSelectedPlayer]);
 
-  // Pre-bake static stadium background once to an offscreen canvas
-  const bakeBackground = useCallback(() => {
-    const bg = document.createElement('canvas');
-    bg.width = WORLD_WIDTH;
-    bg.height = WORLD_HEIGHT;
-    const ctx = bg.getContext('2d');
-    if (!ctx) return;
+  // Activate a Once-Per-Match Ability (C.9 — super_shot & curved_pass)
+  const handleActivateAbility = useCallback(
+    (abilityId: ActiveAbilityId) => {
+      const g = gameRef.current;
+      const activeTeam = g.turn;
+      if (g.phase !== 'aim') return;
+      if (activeTeam === 1 && !isTwoPlayerRef.current) return;
+      if (usedAbilitiesRef.current[activeTeam][abilityId]) return;
 
-    // 1. Stadium background
-    ctx.fillStyle = '#0a100d';
-    ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-
-    // 2. Spectator stands (Tribünler)
-    const drawStands = (startX: number, width: number) => {
-      ctx.fillStyle = '#111a14';
-      ctx.fillRect(startX, 0, width, WORLD_HEIGHT);
-
-      ctx.strokeStyle = '#1b261e';
-      ctx.lineWidth = 1;
-      for (let y = 0; y < WORLD_HEIGHT; y += 14) {
-        ctx.beginPath();
-        ctx.moveTo(startX, y);
-        ctx.lineTo(startX + width, y);
-        ctx.stroke();
+      // Toggle or arm super_shot / curved_pass for this shot
+      if (armedAbilityRef.current === abilityId) {
+        setArmedAbility(null);
+        armedAbilityRef.current = null;
+        return;
       }
 
-      const fanColors = [colorA, colorB, '#ffffff', '#e2e8f0', '#3b82f6', '#ef4444', '#f59e0b'];
-      for (let y = 10; y < WORLD_HEIGHT - 10; y += 14) {
-        for (let col = 0; col < 4; col++) {
-          const cx = startX + 6 + col * 9;
-          const color = fanColors[Math.floor(y * 3 + col * 7) % fanColors.length];
-          ctx.beginPath();
-          ctx.arc(cx, y, 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = color;
-          ctx.fill();
+      setArmedAbility(abilityId);
+      armedAbilityRef.current = abilityId;
+
+      if (g.turnMode === 'FREE_CHOICE') {
+        const targetLocalIdx =
+          abilityId === 'super_shot'
+            ? teamSizeRef.current - 1
+            : Math.max(1, teamSizeRef.current - 2);
+        updateSelectedPlayer(targetLocalIdx, true);
+      }
+
+      setPassBanner(
+        abilityId === 'super_shot'
+          ? `${STRINGS.abilities.activatedToast} 🚀 ${STRINGS.abilities.superShotName}`
+          : `${STRINGS.abilities.activatedToast} 🌀 ${STRINGS.abilities.curvedPassName}`
+      );
+      setTimeout(() => setPassBanner(null), 2000);
+      sound.playSelection();
+      haptics.vibrateTap();
+    },
+    [updateSelectedPlayer]
+  );
+
+  const setupPositions = useCallback(
+    (
+      kickoffTeam: 0 | 1,
+      reason:
+        | 'MAC_BASLANGICI'
+        | 'IKINCI_YARI_BASLANGICI'
+        | 'GOL_SONRASI'
+        | 'UZATMA_BASLANGICI'
+        | 'KULLANICI_YENIDEN_BASLAT' = 'MAC_BASLANGICI'
+    ) => {
+      // Apply any queued mid-match formation changes at kickoff / halftime
+      if (pendingFormationRef.current) {
+        currentFormationRef.current = pendingFormationRef.current;
+        setCurrentFormation(pendingFormationRef.current);
+        pendingFormationRef.current = null;
+        setPendingFormation(null);
+      }
+      if (pendingOppFormationRef.current) {
+        oppFormationRef.current = pendingOppFormationRef.current;
+        setCurrentOppFormation(pendingOppFormationRef.current);
+        pendingOppFormationRef.current = null;
+        setPendingOppFormation(null);
+      }
+
+      const tSize = teamSizeRef.current;
+      const disks = resetDisks(
+        currentFormationRef.current.positions,
+        oppFormationRef.current.positions,
+        tSize
+      );
+      const g = gameRef.current;
+      console.info('[SANTRA TETİKLENDİ] Neden:', reason, {
+        kickoffTeam: kickoffTeam === 0 ? myTeam.n : oppTeam.n,
+        score: [...g.score],
+      });
+
+      g.disks = disks;
+      g.turn = kickoffTeam;
+      g.turnMode = 'FREE_CHOICE';
+      g.passReceiverPlayerIndex = null;
+      g.extraShotGrantedThisTurn = false;
+      g.turnTimer = SHOT_CLOCK_SECONDS;
+      g.isDragging = false;
+      g.activeShotContext = null;
+      g.shotResolved = false;
+      g.closingDefenderIndices = [];
+      g.wallStuckTimer = 0;
+      g.wallStuckAnchorX = CENTER_X;
+      g.wallStuckAnchorY = CENTER_Y;
+      g.gkStuckTimer = 0;
+      g.physicsAccumulator = 0;
+      g.replaySampleAccumulator = 0;
+      g.hitstopTimer = 0;
+      g.penaltyBoxReturnAnim = null;
+      g.botDecision = null;
+      const isHumanTurn = kickoffTeam === 0 || isTwoPlayerRef.current;
+      g.phase = isHumanTurn ? 'aim' : 'bot_thinking';
+      g.waitTimer = isHumanTurn ? 0 : 0.55;
+      replayBufferRef.current = [];
+
+      setTurn(kickoffTeam);
+      lastDisplayedTurnTimeRef.current = SHOT_CLOCK_SECONDS;
+      setTurnTimeLeft(SHOT_CLOCK_SECONDS);
+      const closest = findClosestPlayerToBall(disks, kickoffTeam);
+      updateSelectedPlayer(closest ? closest.playerIndex : tSize - 1, false);
+
+      if (isTwoPlayerRef.current) {
+        setStatusMessage(
+          kickoffTeam === 0 ? STRINGS.matchHud.twoPlayerTurn1 : STRINGS.matchHud.twoPlayerTurn2
+        );
+      } else {
+        setStatusMessage(
+          kickoffTeam === 0
+            ? 'Sıra sizde! Sahadaki oyuncunuza dokunun veya çekip bırakarak vurun'
+            : `${oppTeam.n} santra yapıyor...`
+        );
+      }
+    },
+    [myTeam.n, oppTeam.n, updateSelectedPlayer]
+  );
+
+  // Set up a specific Free Kick & Target attempt (0..9) with shooter, goalkeeper, 2-3 defender wall (baraj), and 3D target ring
+  const setupFreeKickAttempt = useCallback(
+    (shotIndex: number) => {
+      const scenario = FREE_KICK_SCENARIOS[shotIndex % FREE_KICK_SCENARIOS.length];
+      const tSize = teamSizeRef.current;
+      const disks = resetDisks(
+        currentFormationRef.current.positions,
+        oppFormationRef.current.positions,
+        tSize
+      );
+
+      const ball = disks[disks.length - 1];
+      if (ball) {
+        ball.x = scenario.ballX;
+        ball.y = scenario.ballY;
+        ball.vx = 0;
+        ball.vy = 0;
+        ball.z = 0;
+        ball.vz = 0;
+        ball.spin = 0;
+      }
+
+      // Park non-shooter Team 0 teammates neatly in own half so they never obstruct the free kick
+      const shooterLocalIdx = tSize - 1;
+      for (let i = 0; i < tSize; i++) {
+        const d = disks[i];
+        if (!d) continue;
+        d.vx = 0;
+        d.vy = 0;
+        if (i === 0) {
+          d.x = CENTER_X;
+          d.y = PITCH_BOTTOM - 40;
+        } else if (i === shooterLocalIdx) {
+          // Place shooter slightly behind the ball along the ball-to-goal line
+          const toGoalDx = CENTER_X - scenario.ballX;
+          const toGoalDy = PITCH_TOP - scenario.ballY;
+          const toGoalLen = Math.hypot(toGoalDx, toGoalDy) || 1;
+          d.x = scenario.ballX - (toGoalDx / toGoalLen) * 34;
+          d.y = scenario.ballY - (toGoalDy / toGoalLen) * 34;
+        } else {
+          d.x = PITCH_LEFT + 70 + i * 44;
+          d.y = CENTER_Y + 110 + (i % 2) * 35;
         }
       }
-    };
 
-    drawStands(0, PITCH_LEFT - 4);
-    drawStands(PITCH_RIGHT + 4, WORLD_WIDTH - PITCH_RIGHT - 4);
+      // Place Opponent Goalkeeper in Top Goal and 2-3 Opponent Defenders in a realistic defensive wall (baraj)
+      const wallDx = CENTER_X - scenario.ballX;
+      const wallDy = PITCH_TOP - scenario.ballY;
+      const wallDist = Math.hypot(wallDx, wallDy) || 1;
+      const dirX = wallDx / wallDist;
+      const dirY = wallDy / wallDist;
+      const perpX = -dirY;
+      const perpY = dirX;
+      const wallCenterX = scenario.ballX + dirX * 78;
+      const wallCenterY = scenario.ballY + dirY * 78;
 
-    // 3. Turf and mower grass stripes
-    ctx.fillStyle = '#164024';
-    ctx.fillRect(PITCH_LEFT, PITCH_TOP, PITCH_RIGHT - PITCH_LEFT, PITCH_BOTTOM - PITCH_TOP);
-
-    const stripeHeight = (PITCH_BOTTOM - PITCH_TOP) / 10;
-    for (let i = 0; i < 10; i++) {
-      ctx.fillStyle = i % 2 === 0 ? '#1b4d2c' : '#215c35';
-      ctx.fillRect(PITCH_LEFT, PITCH_TOP + i * stripeHeight, PITCH_RIGHT - PITCH_LEFT, stripeHeight);
-    }
-
-    // Outer boundary line
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 3.5;
-    ctx.strokeRect(PITCH_LEFT, PITCH_TOP, PITCH_RIGHT - PITCH_LEFT, PITCH_BOTTOM - PITCH_TOP);
-
-    // Halfway line & center circle
-    ctx.beginPath();
-    ctx.moveTo(PITCH_LEFT, CENTER_Y);
-    ctx.lineTo(PITCH_RIGHT, CENTER_Y);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(CENTER_X, CENTER_Y, 50, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(CENTER_X, CENTER_Y, 4, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-
-    // Corner arcs
-    const cornerR = 14;
-    ctx.beginPath();
-    ctx.arc(PITCH_LEFT, PITCH_TOP, cornerR, 0, Math.PI / 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(PITCH_RIGHT, PITCH_TOP, cornerR, Math.PI / 2, Math.PI);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(PITCH_LEFT, PITCH_BOTTOM, cornerR, Math.PI * 1.5, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(PITCH_RIGHT, PITCH_BOTTOM, cornerR, Math.PI, Math.PI * 1.5);
-    ctx.stroke();
-
-    // Penalty boxes
-    const boxW = 210;
-    const boxH = 70;
-    ctx.strokeRect(CENTER_X - boxW / 2, PITCH_TOP, boxW, boxH);
-    ctx.strokeRect(CENTER_X - boxW / 2, PITCH_BOTTOM - boxH, boxW, boxH);
-
-    // Small boxes
-    const smallBoxW = 110;
-    const smallBoxH = 26;
-    ctx.strokeRect(CENTER_X - smallBoxW / 2, PITCH_TOP, smallBoxW, smallBoxH);
-    ctx.strokeRect(CENTER_X - smallBoxW / 2, PITCH_BOTTOM - smallBoxH, smallBoxW, smallBoxH);
-
-    // Arcs
-    ctx.beginPath();
-    ctx.arc(CENTER_X, PITCH_TOP + boxH, 36, 0, Math.PI);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(CENTER_X, PITCH_BOTTOM - boxH, 36, Math.PI, Math.PI * 2);
-    ctx.stroke();
-
-    // Goal nets
-    const drawNet = (yPos: number, isTop: boolean, kitColor: string) => {
-      const netHeight = 44;
-      const yStart = isTop ? yPos - netHeight : yPos;
-
-      ctx.fillStyle = 'rgba(10, 10, 10, 0.65)';
-      ctx.fillRect(GOAL_LEFT, yStart, GOAL_RIGHT - GOAL_LEFT, netHeight);
-
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(GOAL_LEFT, yStart, GOAL_RIGHT - GOAL_LEFT, netHeight);
-
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let x = GOAL_LEFT; x <= GOAL_RIGHT; x += 10) {
-        ctx.moveTo(x, yStart);
-        ctx.lineTo(x, yStart + netHeight);
+      for (let i = 0; i < tSize; i++) {
+        const d = disks[tSize + i];
+        if (!d) continue;
+        d.vx = 0;
+        d.vy = 0;
+        if (i === 0) {
+          // Opponent Goalkeeper patrols near center/opposite side of target ring
+          d.x =
+            scenario.targetX > CENTER_X
+              ? CENTER_X - 10
+              : scenario.targetX < CENTER_X
+              ? CENTER_X + 10
+              : CENTER_X;
+          d.y = PITCH_TOP + 22;
+        } else if (i <= scenario.wallCount) {
+          // Wall defender (baraj)
+          const wallSlot = i - 1 - (scenario.wallCount - 1) * 0.5;
+          const spacing = d.r * 2.15;
+          d.x = Math.max(
+            PITCH_LEFT + d.r + 8,
+            Math.min(PITCH_RIGHT - d.r - 8, wallCenterX + perpX * wallSlot * spacing)
+          );
+          d.y = Math.max(
+            PITCH_TOP + 44,
+            Math.min(CENTER_Y - 20, wallCenterY + perpY * wallSlot * spacing)
+          );
+        } else {
+          // Park remaining opponent defenders behind midfield
+          d.x = PITCH_LEFT + 70 + i * 44;
+          d.y = CENTER_Y + 180;
+        }
       }
-      for (let y = yStart; y <= yStart + netHeight; y += 8) {
-        ctx.moveTo(GOAL_LEFT, y);
-        ctx.lineTo(GOAL_RIGHT, y);
+
+      const g = gameRef.current;
+      g.disks = disks;
+      g.turn = 0;
+      g.turnMode = 'FREE_CHOICE';
+      g.passReceiverPlayerIndex = null;
+      g.extraShotGrantedThisTurn = false;
+      g.turnTimer = 25;
+      g.isDragging = false;
+      g.activeShotContext = null;
+      g.shotResolved = false;
+      g.closingDefenderIndices = [];
+      g.physicsAccumulator = 0;
+      g.hitstopTimer = 0;
+      g.phase = 'aim';
+
+      freeKickAttemptMetaRef.current = {
+        postHit: false,
+        targetHit: false,
+        moveElapsed: 0,
+        resolving: false,
+      };
+
+      setTurn(0);
+      lastDisplayedTurnTimeRef.current = 25;
+      setTurnTimeLeft(25);
+      updateSelectedPlayer(shooterLocalIdx, true);
+      setStatusMessage(
+        `🎯 Atış ${shotIndex + 1}/10 (${scenario.label}) — Falso seçin ve parmağınızı çekip bırakarak hedefe vurun!`
+      );
+    },
+    [updateSelectedPlayer]
+  );
+
+  // Start Second Half after 45' Halftime Break
+  const handleStartSecondHalf = useCallback(() => {
+    setShowHalftimeModal(false);
+    setupPositions(1, 'IKINCI_YARI_BASLANGICI');
+    sound.playWhistle(false);
+    setPassBanner('⚽ 2. Yarı Başladı!');
+    setTimeout(() => setPassBanner(null), 1600);
+  }, [setupPositions]);
+
+  // Launch a Penalty Kick (used by 1P direct release, 1P bot kick, and 2P after keeper dive choice)
+  const executePenaltyKickLaunch = useCallback(
+    (
+      kickingTeam: 0 | 1,
+      shot: PenaltyLockedShot,
+      keeperDiveChoice?: 'left' | 'center' | 'right'
+    ) => {
+      const g = gameRef.current;
+      const tSize = teamSizeRef.current;
+      const shooterLocalIdx = tSize - 1;
+      const shooterDisk = g.disks[kickingTeam * tSize + shooterLocalIdx];
+      const ball = g.disks[g.disks.length - 1];
+      const defendingTeam: 0 | 1 = kickingTeam === 0 ? 1 : 0;
+      const defKeeper = g.disks[defendingTeam * tSize];
+      if (!shooterDisk || !ball) return;
+
+      const powerRatio = Math.max(0.25, Math.min(1, shot.pullDist / MAX_PULL_DISTANCE));
+      const ballSpeed = 720 + powerRatio * 340;
+
+      // Place shooter just behind ball with follow-through kick animation (never misses the ball!)
+      shooterDisk.x = ball.x - shot.aimDirX * (shooterDisk.r + ball.r + 3);
+      shooterDisk.y = ball.y - shot.aimDirY * (shooterDisk.r + ball.r + 3);
+      shooterDisk.vx = shot.aimDirX * 150;
+      shooterDisk.vy = shot.aimDirY * 150;
+      shooterDisk.animState = 'kick';
+      shooterDisk.animTimer = 0.45;
+
+      // Launch ball directly toward the aimed goal target with corner spin & slight loft
+      ball.vx = shot.aimDirX * ballSpeed;
+      ball.vy = shot.aimDirY * ballSpeed;
+      ball.vz = 95 + powerRatio * 90;
+      ball.spin = shot.spin;
+
+      // Goalkeeper dive reaction (either explicit choice in 2P / 1P quick button, or AI reaction)
+      if (defKeeper) {
+        let chosenDive: 'left' | 'center' | 'right' = keeperDiveChoice ?? 'center';
+        if (!keeperDiveChoice && !isTwoPlayerRef.current && defendingTeam === 1) {
+          // AI keeper dive logic: guesses direction with difficulty-based accuracy
+          const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+          const readChance = activeDiff === 0 ? 0.25 : activeDiff === 1 ? 0.38 : 0.5;
+          const actualSide: 'left' | 'center' | 'right' =
+            shot.aimDirX < -0.11 ? 'left' : shot.aimDirX > 0.11 ? 'right' : 'center';
+          if (Math.random() < readChance) {
+            chosenDive = actualSide;
+          } else {
+            const options: ('left' | 'center' | 'right')[] = ['left', 'center', 'right'];
+            chosenDive = options[Math.floor(Math.random() * options.length)];
+          }
+        }
+
+        if (chosenDive === 'left') {
+          defKeeper.vx = -295;
+          defKeeper.vy = 0;
+          defKeeper.animState = 'dive_left';
+          defKeeper.animTimer = 0.55;
+        } else if (chosenDive === 'right') {
+          defKeeper.vx = 295;
+          defKeeper.vy = 0;
+          defKeeper.animState = 'dive_right';
+          defKeeper.animTimer = 0.55;
+        } else {
+          defKeeper.vx = 0;
+          defKeeper.vy = 0;
+          defKeeper.animState = 'save';
+          defKeeper.animTimer = 0.55;
+        }
       }
-      ctx.stroke();
 
-      ctx.strokeStyle = kitColor;
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(GOAL_LEFT, yPos);
-      ctx.lineTo(GOAL_RIGHT, yPos);
-      ctx.stroke();
-    };
+      g.activeShotContext = {
+        shotTeam: kickingTeam,
+        shooterPlayerId: shooterLocalIdx,
+        shotType: 'shot',
+        shooterWasInInteractionRadius: true,
+        shooterTouchedBall: true,
+        lastTouchTeam: kickingTeam,
+        lastTouchPlayerId: shooterLocalIdx,
+        ballStartX: ball.x,
+        ballStartY: ball.y,
+        aimDirX: shot.aimDirX,
+        aimDirY: shot.aimDirY,
+        extraShotAlreadyGranted: true,
+        passDisabled: true,
+        isPenaltyMode: true,
+      };
 
-    drawNet(PITCH_TOP, true, colorB);
-    drawNet(PITCH_BOTTOM, false, colorA);
-
-    // 4. Stadium Floodlights
-    const floodlights = [
-      [PITCH_LEFT - 12, PITCH_TOP - 12],
-      [PITCH_RIGHT + 12, PITCH_TOP - 12],
-      [PITCH_LEFT - 12, PITCH_BOTTOM + 12],
-      [PITCH_RIGHT + 12, PITCH_BOTTOM + 12],
-    ];
-
-    floodlights.forEach(([fx, fy]) => {
-      const lightGrad = ctx.createRadialGradient(fx, fy, 4, fx, fy, 280);
-      lightGrad.addColorStop(0, 'rgba(255, 250, 220, 0.28)');
-      lightGrad.addColorStop(0.5, 'rgba(255, 250, 220, 0.08)');
-      lightGrad.addColorStop(1, 'rgba(255, 250, 220, 0)');
-
-      ctx.fillStyle = lightGrad;
-      ctx.beginPath();
-      ctx.arc(fx, fy, 280, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#cbd5e1';
-      ctx.beginPath();
-      ctx.arc(fx, fy, 6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    });
-
-    bgCanvasRef.current = bg;
-  }, [colorA, colorB]);
-
-  useEffect(() => {
-    bakeBackground();
-  }, [bakeBackground]);
-
-  // Sync mute, passEnabled, and aimGuideEnabled state with settings changes and support Escape/P pause key
-  useEffect(() => {
-    const unsub = subscribeSettings((s) => {
-      setIsMuted(!s.soundEnabled);
-      setAimGuideEnabled(s.aimGuideEnabled);
-      gameStateRef.current.passEnabled = s.passEnabled;
-      gameStateRef.current.aimGuideEnabled = s.aimGuideEnabled;
-    });
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
-        setIsPaused((prev) => {
-          const next = !prev;
-          gameStateRef.current.isPaused = next;
-          lastTimeRef.current = performance.now();
-          lastHeartbeatTimeRef.current = performance.now();
-          physicsAccumulatorRef.current = 0;
-          document.body.dataset.state = next ? 'paused' : 'playing';
-          return next;
-        });
+      const pen = penaltyStateRef.current;
+      if (pen) {
+        const nextPen: PenaltyShootoutState = {
+          ...pen,
+          stage: 'moving',
+          lockedShot: null,
+        };
+        penaltyStateRef.current = nextPen;
+        setPenaltyState(nextPen);
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      unsub();
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
 
-  const lastToastTextRef = useRef<string>('');
-  const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
-  /**
-   * Compact top-corner status badge (Requirement 4):
-   * Small, semi-transparent, only shown when state changes, disappears after 1.4s.
-   */
-  const triggerToast = useCallback(
-    (text: string, type: 'pass' | 'turnover' | 'shot' | 'alert' | 'goal' = 'pass') => {
-      if (lastToastTextRef.current === text) return;
-      lastToastTextRef.current = text;
-      if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
-      setPassBanner({ text, type });
-      toastTimeoutRef.current = setTimeout(() => {
-        setPassBanner(null);
-        lastToastTextRef.current = '';
-      }, 1500);
+      sound.playKick(powerRatio);
+      haptics.vibrateTap();
+      g.penaltyMoveElapsed = 0;
+      g.physicsAccumulator = 0;
+      g.phase = 'penalty_move';
+      setStatusMessage('⚽ Penaltı vuruşu yapıldı!');
     },
     []
   );
 
-  /**
-   * Centralized turn / attempt / extra-shot state manager.
-   * Resets all shot and selection invariants in a single authoritative place.
-   */
-  const applyTurnTransition = useCallback(
-    (
-      nextTeam: number,
-      mode: TurnMode,
-      receiverPlayerIdx: number | null,
-      customStatus?: string
-    ) => {
-      const g = gameStateRef.current;
-      g.turn = nextTeam;
-      setCurrentTurn(nextTeam);
-      g.turnMode = mode;
-      setTurnMode(mode);
-      g.passReceiverPlayerIndex = mode === 'PASS_RECEIVER_ONLY' ? receiverPlayerIdx : null;
-      setPassReceiverPlayerIndex(mode === 'PASS_RECEIVER_ONLY' ? receiverPlayerIdx : null);
+  // 2-Player (or 1-Player Keeper) Penalty Dive Selection Handler
+  const handlePenaltyKeeperDiveChoice = useCallback(
+    (diveDir: 'left' | 'center' | 'right') => {
+      const g = gameRef.current;
+      const pen = penaltyStateRef.current;
+      if (!pen || g.phase !== 'penalty_aim') return;
 
-      // Single centralized turn/attempt counter reset (reset per-shot flag so 2nd/3rd passes are allowed!)
-      g.remainingActionsInTurn = 1;
-      g.extraShotGrantedThisTurn = false;
-      g.shotResolved = true;
-      g.activeShotContext = null;
-      g.drag = null;
-      g.botAim = null;
-      g.passTargetTeammateIdx = -1;
-      g.lastAimTargetTeammateDiskIdx = -1;
-      g.ballEnteredTargetCaptureZone = false;
-      g.closingDefenderIndices = [];
-      g.moveElapsedSeconds = 0;
-      g.turnTimer = SHOT_CLOCK_SECONDS;
-      lastTurnTimerSecRef.current = SHOT_CLOCK_SECONDS;
-      setTurnTimerDisplay(SHOT_CLOCK_SECONDS);
-
-      // Top-corner status notification (subtle, 11px, auto-hides after 1.5s)
-      if (nextTeam === 1 && !isTwoPlayer) {
-        triggerToast('Top karşı tarafta', 'turnover');
-      } else if (mode === 'PASS_RECEIVER_ONLY' && receiverPlayerIdx !== null) {
-        const jerseyNo = ROLES[receiverPlayerIdx]?.number ?? receiverPlayerIdx + 1;
-        triggerToast(`Pas tamamlandı! #${jerseyNo}`, 'pass');
-      } else {
-        triggerToast(isTwoPlayer ? `Sıra ${nextTeam === 0 ? teamA.n : teamB.n}'da` : 'Sıra sende', 'pass');
+      // In 2-Player mode when shooter has locked their shot: launch ball and dive keeper
+      if (pen.stage === 'keeper_choice' && pen.lockedShot) {
+        executePenaltyKickLaunch(pen.kickingTeam, pen.lockedShot, diveDir);
+        return;
       }
 
-      const closest = findClosestPlayerToBall(g.disks, nextTeam);
-      const chosenPlayerIdx =
-        mode === 'PASS_RECEIVER_ONLY' && receiverPlayerIdx !== null
-          ? receiverPlayerIdx
-          : closest
-          ? closest.playerIndex
-          : PLAYERS_PER_TEAM - 1;
-
-      g.selectedPlayer = chosenPlayerIdx;
-      setSelectedPlayerIndex(chosenPlayerIdx);
-
-      const isHuman = nextTeam === 0 || isTwoPlayer;
-      if (isHuman) {
-        g.phase = 'aim';
-        if (closest) {
-          g.possessionPulse = {
-            diskIdx:
-              mode === 'PASS_RECEIVER_ONLY' && receiverPlayerIdx !== null
-                ? nextTeam * PLAYERS_PER_TEAM + receiverPlayerIdx
-                : closest.diskIndex,
-            timer: 1.4,
-            color: mode === 'PASS_RECEIVER_ONLY' ? '#22c55e' : nextTeam === 0 ? '#38bdf8' : '#f59e0b',
-          };
+      // In 1-Player mode when AI is about to shoot: move human keeper immediately toward chosen side
+      if (!isTwoPlayerRef.current && pen.kickingTeam === 1) {
+        const myKeeper = g.disks[0];
+        if (myKeeper) {
+          const targetX =
+            diveDir === 'left'
+              ? GOAL_LEFT + myKeeper.r + 16
+              : diveDir === 'right'
+              ? GOAL_RIGHT - myKeeper.r - 16
+              : CENTER_X;
+          myKeeper.x = targetX;
+          myKeeper.y = PITCH_TOP + 24;
+          myKeeper.animState =
+            diveDir === 'left' ? 'dive_left' : diveDir === 'right' ? 'dive_right' : 'save';
+          myKeeper.animTimer = 0.45;
+          haptics.vibrateTap();
         }
-        if (customStatus) {
-          setStatusMessage(customStatus);
-        } else if (mode === 'PASS_RECEIVER_ONLY') {
-          setStatusMessage('Pas tamamlandı! Sıra pası alan oyuncuda.');
-        } else {
-          setStatusMessage(
-            isTwoPlayer
-              ? `Sıra ${nextTeam === 0 ? `1. Oyuncu (${teamA.n})` : `2. Oyuncu (${teamB.n})`}'da.`
-              : 'Sıra sende. İstediğin oyuncuyu seç ve fırlat!'
-          );
-        }
-      } else {
-        g.phase = 'bot_thinking';
-        g.waitTimer = difficulty === 0 ? 0.72 : difficulty === 1 ? 0.52 : 0.38;
-        if (closest) {
-          g.possessionPulse = {
-            diskIdx:
-              mode === 'PASS_RECEIVER_ONLY' && receiverPlayerIdx !== null
-                ? PLAYERS_PER_TEAM + receiverPlayerIdx
-                : closest.diskIndex,
-            timer: 1.4,
-            color: '#f59e0b',
-          };
-        }
-        setStatusMessage(customStatus || `${teamB.n} hamle hazırlığında...`);
       }
     },
-    [difficulty, isTwoPlayer, teamA.n, teamB.n, triggerToast]
+    [executePenaltyKickLaunch]
   );
 
-  // Kickoff setup with 7 players per team
-  useEffect(() => {
-    sound.playWhistle();
-    const g = gameStateRef.current;
-    g.disks = resetDisks(userFormation.positions, botFormation.positions);
-    g.remainingSeconds = MATCH_DURATION_SECONDS;
-    g.isExtraTime = false;
-    g.halfTimeAnnounced = false;
-    g.lastMinuteAnnounced = false;
-    g.score = [0, 0];
-    setScore([0, 0]);
-    setRemainingSeconds(MATCH_DURATION_SECONDS);
-    setIsExtraTime(false);
+  // Equal Substitution Handler for both Team 0 and Team 1 (in 2P mode)
+  const handleSubstitute = useCallback(
+    (subOpt: SubstituteOption) => {
+      const tSize = teamSizeRef.current;
+      const activeTeam: 0 | 1 =
+        isTwoPlayerRef.current && gameRef.current.turn === 1 ? 1 : 0;
 
-    const startingTurn = Math.random() < 0.5 ? 0 : 1;
-    applyTurnTransition(startingTurn, 'FREE_CHOICE', null);
-  }, [teamA, teamB, userFormation, botFormation, isTwoPlayer, applyTurnTransition]);
+      if (subOutSlotIdx <= 0 || subOutSlotIdx >= tSize) return;
+      if (!subOpt.targetRoleIndices.includes(subOutSlotIdx)) return;
 
-  // Main 60-120 FPS animation, fixed-timestep physics, and Android WebView watchdog
-  useEffect(() => {
-    lastTimeRef.current = performance.now();
-    lastHeartbeatTimeRef.current = performance.now();
-    physicsAccumulatorRef.current = 0;
-    isRafActiveRef.current = true;
-
-    const handleVisibilityChange = () => {
-      const now = performance.now();
-      lastTimeRef.current = now;
-      lastHeartbeatTimeRef.current = now;
-      physicsAccumulatorRef.current = 0;
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleVisibilityChange);
-
-    const handleError = (e: ErrorEvent) => {
-      lastErrorRef.current = `${e.message} (${e.filename}:${e.lineno})`;
-    };
-    const handleRejection = (e: PromiseRejectionEvent) => {
-      lastErrorRef.current = `Promise: ${String(e.reason)}`;
-    };
-    window.addEventListener('error', handleError);
-    window.addEventListener('unhandledrejection', handleRejection);
-
-    const evaluateMatchClockEnd = (): boolean => {
-      const g = gameStateRef.current;
-      if (g.remainingSeconds > 0 || g.phase === 'move' || g.phase === 'goal_pause' || g.phase === 'end') {
-        return false;
-      }
-      if (areDisksMoving(g.disks)) {
-        return false;
-      }
-
-      const matchCheck = checkMatchEnd(
-        g.remainingSeconds,
-        g.score[0],
-        g.score[1],
-        isKnockout,
-        g.isExtraTime
-      );
-
-      if (matchCheck.startExtraTime) {
-        sound.playWhistle();
-        g.isExtraTime = true;
-        setIsExtraTime(true);
-        g.remainingSeconds = EXTRA_TIME_SECONDS;
-        setRemainingSeconds(EXTRA_TIME_SECONDS);
-        applyTurnTransition(
-          g.turn,
-          'FREE_CHOICE',
-          null,
-          '⚡ Uzatma Devresi: Altın Gol! İlk atan kazanır.'
+      if (activeTeam === 0) {
+        if (subsRemaining <= 0 || usedSubIds.includes(subOpt.subId)) return;
+        const outSlot = mySlotsRef.current[subOutSlotIdx];
+        const benchName = getFictionalPlayerName(myTeam.id, 8 + subOpt.subId);
+        setMySlots((prev) =>
+          prev.map((slot, idx) =>
+            idx === subOutSlotIdx
+              ? {
+                  ...slot,
+                  name: benchName,
+                  number: subOpt.number,
+                  roleTitle: subOpt.roleLabel,
+                  stamina: 100,
+                  subbedIn: true,
+                  statsBonus: { ...subOpt.statsBonus },
+                }
+              : slot
+          )
         );
-        return true;
-      } else if (matchCheck.startPenalties) {
-        sound.playWhistle();
-        g.phase = 'end';
-        triggerPenaltyShootout();
-        return true;
-      } else if (matchCheck.finished) {
-        sound.playWhistle();
-        haptics.vibrateMatchEnd();
-        g.phase = 'end';
-        setStatusMessage('Maç sona erdi!');
-        setTimeout(() => {
-          onMatchFinish({ scoreA: g.score[0], scoreB: g.score[1] });
-        }, 1800);
-        return true;
+        if (scene3DRef.current) {
+          scene3DRef.current.updatePlayerJerseyNumber(subOutSlotIdx, subOpt.number);
+        }
+        setSubsRemaining((prev) => prev - 1);
+        setUsedSubIds((prev) => [...prev, subOpt.subId]);
+        setShowSubModal(false);
+        updateSelectedPlayer(subOutSlotIdx, true);
+        setPassBanner(
+          `🔄 Oyuncu Değişikliği (${myTeam.n}): ${outSlot.number} ${outSlot.name} ➔ ${subOpt.number} ${benchName}`
+        );
+      } else {
+        if (subsRemainingB <= 0 || usedSubIdsB.includes(subOpt.subId)) return;
+        const outSlot = oppSlotsRef.current[subOutSlotIdx];
+        const benchName = getFictionalPlayerName(oppTeam.id, 8 + subOpt.subId);
+        setOppSlots((prev) =>
+          prev.map((slot, idx) =>
+            idx === subOutSlotIdx
+              ? {
+                  ...slot,
+                  name: benchName,
+                  number: subOpt.number,
+                  roleTitle: subOpt.roleLabel,
+                  stamina: 100,
+                  subbedIn: true,
+                  statsBonus: { ...subOpt.statsBonus },
+                }
+              : slot
+          )
+        );
+        if (scene3DRef.current) {
+          scene3DRef.current.updatePlayerJerseyNumber(tSize + subOutSlotIdx, subOpt.number);
+        }
+        setSubsRemainingB((prev) => prev - 1);
+        setUsedSubIdsB((prev) => [...prev, subOpt.subId]);
+        setShowSubModal(false);
+        updateSelectedPlayer(subOutSlotIdx, true);
+        setPassBanner(
+          `🔄 Oyuncu Değişikliği (${oppTeam.n}): ${outSlot.number} ${outSlot.name} ➔ ${subOpt.number} ${benchName}`
+        );
       }
-      return false;
-    };
 
-    const tickFrame = (nowTime: number) => {
-      try {
-        const rawDelta = (nowTime - lastTimeRef.current) / 1000;
-        lastTimeRef.current = nowTime;
-        lastHeartbeatTimeRef.current = nowTime;
-        rAFCountRef.current++;
+      setTimeout(() => setPassBanner(null), 2600);
+      sound.playSelection();
+      haptics.vibrateTap();
+    },
+    [
+      subsRemaining,
+      usedSubIds,
+      subsRemainingB,
+      usedSubIdsB,
+      subOutSlotIdx,
+      myTeam.id,
+      myTeam.n,
+      oppTeam.id,
+      oppTeam.n,
+      updateSelectedPlayer,
+    ]
+  );
 
-        const dt = Math.max(0, Math.min(rawDelta, 0.1));
+  const computeMatchMVP = useCallback(
+    (
+      myFinalScore: number,
+      oppFinalScore: number
+    ): { mvpName: string; mvpTeamName: string; mvpReason: string } => {
+      const strikerIdx = teamSizeRef.current - 1;
+      let bestScore = -1;
+      let bestName = mySlotsRef.current[strikerIdx]?.name || 'Kaptan';
+      let bestNumber = mySlotsRef.current[strikerIdx]?.number || 9;
+      let bestTeam = myTeam.n;
+      let bestReason = 'Maçın en etkili performansı';
 
-        if (rawDelta > 0.001) {
-          const instantFps = 1 / rawDelta;
-          fpsSmoothingRef.current = fpsSmoothingRef.current * 0.92 + instantFps * 0.08;
-        }
-
-        const g = gameStateRef.current;
-
-        if (g.isPaused || penaltyState?.active || document.hidden) {
-          drawCanvas();
-          return;
-        }
-
-        if (g.possessionPulse) {
-          g.possessionPulse.timer -= dt;
-          if (g.possessionPulse.timer <= 0) {
-            g.possessionPulse = null;
-          }
-        }
-
-        // Decrement match clock (3 minutes)
-        if (
-          g.phase === 'aim' ||
-          g.phase === 'move' ||
-          g.phase === 'bot_thinking' ||
-          g.phase === 'bot_aiming'
-        ) {
-          g.remainingSeconds = Math.max(0, g.remainingSeconds - dt);
-
-          const secInt = Math.ceil(g.remainingSeconds);
-          if (secInt !== lastSecRef.current) {
-            lastSecRef.current = secInt;
-            setRemainingSeconds(secInt);
-          }
-
-          if (!g.isExtraTime && !g.halfTimeAnnounced && g.remainingSeconds <= MATCH_DURATION_SECONDS / 2) {
-            g.halfTimeAnnounced = true;
-          }
-
-          if (!g.isExtraTime && !g.lastMinuteAnnounced && g.remainingSeconds <= 20) {
-            g.lastMinuteAnnounced = true;
-          }
-
-          // Check match end across ANY non-moving turn phase
-          if (g.remainingSeconds <= 0 && g.phase !== 'move') {
-            if (evaluateMatchClockEnd()) {
-              drawCanvas();
-              return;
-            }
-          }
-        }
-
-        // 10-Second Shot Clock Rule
-        if (g.phase === 'aim' || g.phase === 'bot_thinking' || g.phase === 'bot_aiming') {
-          g.turnTimer = Math.max(0, g.turnTimer - dt);
-
-          const timerSecInt = Math.ceil(g.turnTimer);
-          if (timerSecInt !== lastTurnTimerSecRef.current) {
-            lastTurnTimerSecRef.current = timerSecInt;
-            setTurnTimerDisplay(timerSecInt);
-          }
-
-          if (checkTurnTimeout(g.turnTimer, g.phase)) {
-            sound.playWhistle();
-            const timedOutTeam = g.turn;
-            const nextTeam = timedOutTeam === 0 ? 1 : 0;
-
-            triggerToast(
-              nextTeam === 0 ? 'Süre doldu · Sıra sende' : `Süre doldu · Top karşı tarafta`,
-              nextTeam === 0 ? 'pass' : 'turnover'
-            );
-            applyTurnTransition(
-              nextTeam,
-              'FREE_CHOICE',
-              null,
-              nextTeam === 0
-                ? 'Rakibin süresi doldu! Sıra sende.'
-                : `10 sn doldu! Sıra karşı tarafa geçti.`
-            );
-          }
-        }
-
-        // Dynamic Tactical Insights
-        if (g.phase === 'aim' && (g.turn === 0 || isTwoPlayer)) {
-          const teamOffset = g.turn === 1 ? PLAYERS_PER_TEAM : 0;
-          const userDisk = g.disks[teamOffset + g.selectedPlayer];
-          const ball = g.disks[g.disks.length - 1];
-          if (userDisk && ball) {
-            const inControlRange = canPlayerControlBall(userDisk, ball, PASS_CONTACT_RADIUS);
-            const closestOpponent = findClosestPlayerToBall(g.disks, 1 - g.turn);
-            if (!inControlRange) {
-              g.tacticalHint = '🎯 Topa yaklaş veya vuruş açısı kur';
-            } else if (closestOpponent && closestOpponent.distance < 85) {
-              g.tacticalHint = '⚠️ Rakip yaklaşıyor! Hızlı oyna.';
-            } else if ((g.turn === 0 && userDisk.y < 310) || (g.turn === 1 && userDisk.y > 510)) {
-              g.tacticalHint = '🎯 Şut fırsatı! Kaleyi dene.';
+      const evaluateSlots = (slots: PlayerMatchSlot[], teamName: string, won: boolean) => {
+        slots.forEach((s) => {
+          const pts = s.goals * 12 + s.passes * 2 + s.saves * 5 + (won ? 4 : 0);
+          if (pts > bestScore) {
+            bestScore = pts;
+            bestName = s.name;
+            bestNumber = s.number;
+            bestTeam = teamName;
+            if (s.goals > 0) {
+              bestReason = `${s.goals} Gol${s.passes > 0 ? ` • ${s.passes} Başarılı Pas` : ''}`;
+            } else if (s.saves >= 2) {
+              bestReason = `${s.saves} Kritik Kurtarış`;
             } else {
-              g.tacticalHint = '💡 Kısa pas veya şut açısı hazır.';
+              bestReason = `${s.passes} Başarılı Pas • %${Math.round(s.stamina)} Kondisyon`;
             }
           }
-        } else {
-          g.tacticalHint = null;
+        });
+      };
+
+      evaluateSlots(mySlotsRef.current, myTeam.n, myFinalScore >= oppFinalScore);
+      evaluateSlots(oppSlotsRef.current, oppTeam.n, oppFinalScore > myFinalScore);
+
+      return {
+        mvpName: `${bestNumber} ${bestName}`,
+        mvpTeamName: bestTeam,
+        mvpReason: bestReason,
+      };
+    },
+    [myTeam.n, oppTeam.n]
+  );
+
+  // Initialize 3D WebGL Scene + ResizeObserver
+  useEffect(() => {
+    const container = mount3DRef.current;
+    if (!container) return;
+
+    const initialSettings = loadSettings();
+    const scene3D = new Pitch3DScene(
+      container,
+      myTeam,
+      oppTeam,
+      initialSettings.stadiumTime
+    );
+    scene3DRef.current = scene3D;
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          scene3D.resize(width, height);
         }
-
-        // Fixed-timestep physics loop
-        let substepsThisFrame = 0;
-
-        if (g.phase === 'move') {
-          g.moveElapsedSeconds += dt;
-          physicsAccumulatorRef.current += dt;
-          let goalDetected = 0;
-
-          const ball = g.disks[g.disks.length - 1];
-          const ballSpeed = ball ? Math.hypot(ball.vx, ball.vy) : 0;
-
-          // Two pressing defenders pursuit towards moving ball (only on non-pass shots when defenders are nearby)
-          if (
-            g.closingDefenderIndices.length > 0 &&
-            ball &&
-            ballSpeed > 30 &&
-            g.activeShotContext?.shotType !== 'pass'
-          ) {
-            const chaseSpeed = DEFENDER_CHASE_SPEEDS[Math.min(2, Math.max(0, difficulty))];
-            for (let dIdx = 0; dIdx < g.closingDefenderIndices.length; dIdx++) {
-              const defDiskIdx = g.closingDefenderIndices[dIdx];
-              const defDisk = g.disks[defDiskIdx];
-              if (!defDisk) continue;
-              const distDefToBall = Math.hypot(defDisk.x - ball.x, defDisk.y - ball.y);
-              if (distDefToBall < 115) {
-                let targetX = ball.x;
-                let targetY = ball.y;
-                // Keep 2nd pressing defender slightly offset from 1st defender so they never pinch the ball together
-                if (dIdx === 1) {
-                  const firstDef = g.disks[g.closingDefenderIndices[0]];
-                  if (firstDef) {
-                    const sepDx = defDisk.x - firstDef.x;
-                    const sepDy = defDisk.y - firstDef.y;
-                    const sepDist = Math.hypot(sepDx, sepDy) || 1;
-                    if (sepDist < 66) {
-                      targetX += (sepDx / sepDist) * 34;
-                      targetY += (sepDy / sepDist) * 34;
-                    }
-                  }
-                }
-
-                stepDefenderClosing(defDisk, targetX, targetY, chaseSpeed * (dIdx === 0 ? 1 : 0.88), dt);
-
-                if (checkDefenderInterception(defDisk, ball)) {
-                  sound.playCollision(135);
-                  if (g.passEnabled) {
-                    ball.vx *= 0.25;
-                    ball.vy *= 0.25;
-                    defDisk.vx = 0;
-                    defDisk.vy = 0;
-                  }
-                  const interceptingTeam = defDisk.teamIndex ?? (g.lastShootingTeam === 0 ? 1 : 0);
-                  if (g.activeShotContext) {
-                    g.activeShotContext.lastTouchTeam = interceptingTeam;
-                    g.activeShotContext.lastTouchPlayerId = defDisk.playerIndex ?? 0;
-                    g.activeShotContext.shotType = 'interception';
-                  }
-                  g.closingDefenderIndices = [];
-                  g.possessionPulse = {
-                    diskIdx:
-                      defDisk.playerIndex !== undefined
-                        ? interceptingTeam === 0
-                          ? defDisk.playerIndex
-                          : defDisk.playerIndex + PLAYERS_PER_TEAM
-                        : 0,
-                    timer: 1.4,
-                    color: interceptingTeam === 0 ? '#38bdf8' : '#f87171',
-                  };
-                  break;
-                }
-              }
-            }
-          }
-
-          while (physicsAccumulatorRef.current >= PHYSICS_DT && substepsThisFrame < MAX_SUBSTEPS) {
-            physicsAccumulatorRef.current -= PHYSICS_DT;
-            substepsThisFrame++;
-
-            const prevBallX = ball.x;
-            const prevBallY = ball.y;
-
-            const result = physicsStep(g.disks, PHYSICS_DT, g.activeShotContext);
-
-            if (result.ballContactTeam !== null && g.activeShotContext) {
-              g.activeShotContext.lastTouchTeam = result.ballContactTeam;
-              g.activeShotContext.lastTouchPlayerId = result.ballContactPlayerIndex;
-              if (
-                result.ballContactTeam === g.activeShotContext.shotTeam &&
-                result.ballContactPlayerIndex === g.activeShotContext.shooterPlayerId
-              ) {
-                if (!g.activeShotContext.shooterTouchedBall) {
-                  g.activeShotContext.shooterTouchedBall = true;
-                  g.activeShotContext.shooterWasInInteractionRadius = true;
-                  g.activeShotContext.ballStartX = prevBallX;
-                  g.activeShotContext.ballStartY = prevBallY;
-                }
-              }
-            }
-
-            if (result.endlineOut && g.activeShotContext) {
-              g.activeShotContext.endlineHit = true;
-            }
-
-            if (result.sidelineHit && g.activeShotContext) {
-              g.activeShotContext.sidelineHit = true;
-            }
-
-            if (g.lastAimTargetTeammateDiskIdx >= 0 && g.disks[g.lastAimTargetTeammateDiskIdx]) {
-              const tm = g.disks[g.lastAimTargetTeammateDiskIdx];
-              const sweptDist = distancePointToSegment(tm.x, tm.y, prevBallX, prevBallY, ball.x, ball.y);
-              if (sweptDist <= PASS_CONTACT_RADIUS) {
-                g.ballEnteredTargetCaptureZone = true;
-              }
-            }
-
-            if (result.postHit) {
-              sound.playPost();
-            }
-
-            if (result.highestCollisionImpulse > 120) {
-              sound.playCollision(result.highestCollisionImpulse);
-            }
-
-            if (result.goal > 0) {
-              goalDetected = result.goal;
-              break;
-            }
-
-            if (!areDisksMoving(g.disks)) {
-              break;
-            }
-          }
-
-          if (physicsAccumulatorRef.current > PHYSICS_DT * 3) {
-            physicsAccumulatorRef.current = 0;
-          }
-
-          // Safety clamp: prevent any ball/disk from sliding longer than 6.0s and locking turn
-          if (g.moveElapsedSeconds > 6.0 && goalDetected === 0) {
-            for (const d of g.disks) {
-              d.vx = 0;
-              d.vy = 0;
-            }
-          }
-
-          if (goalDetected > 0) {
-            physicsAccumulatorRef.current = 0;
-            g.closingDefenderIndices = [];
-            handleGoal(goalDetected);
-          } else if (!areDisksMoving(g.disks) && !g.shotResolved) {
-            g.shotResolved = true;
-            physicsAccumulatorRef.current = 0;
-            g.closingDefenderIndices = [];
-
-            const shotTeam = g.activeShotContext?.shotTeam ?? g.lastShootingTeam;
-            const shooterPlayer = g.activeShotContext?.shooterPlayerId ?? g.lastShooterPlayer;
-
-            const passResult = checkPassSuccess(
-              g.disks,
-              shotTeam,
-              shooterPlayer,
-              g.lastAimTargetTeammateDiskIdx >= 0 ? g.lastAimTargetTeammateDiskIdx : null,
-              g.ballEnteredTargetCaptureZone,
-              PASS_MAX_DISTANCE,
-              PASS_CONTACT_RADIUS,
-              g.activeShotContext ?? undefined
-            );
-
-            if (
-              passResult.isPass &&
-              passResult.receiverPlayerIndex !== undefined &&
-              passResult.receiverDiskIndex !== undefined
-            ) {
-              if (g.activeShotContext) {
-                g.activeShotContext.extraShotAlreadyGranted = true;
-              }
-              sound.playPass();
-              const receiverIdx = passResult.receiverPlayerIndex;
-              const receiverJersey = ROLES[receiverIdx]?.number ?? receiverIdx + 1;
-
-              g.passHighlightIndex = passResult.receiverDiskIndex;
-              setTimeout(() => {
-                g.passHighlightIndex = -1;
-              }, 1600);
-
-              triggerToast(`Pas tamamlandı (#${receiverJersey})`, 'pass');
-              applyTurnTransition(
-                shotTeam,
-                'PASS_RECEIVER_ONLY',
-                receiverIdx,
-                shotTeam === 0 || isTwoPlayer
-                  ? `Pas tamamlandı! Sıra #${receiverJersey} numaralı oyuncuda.`
-                  : `${teamB.n} pası tamamladı, atağı sürdürüyor...`
-              );
-            } else {
-              const nextTeam = shotTeam === 0 ? 1 : 0;
-              triggerToast(
-                nextTeam === 0
-                  ? 'Sıra sende'
-                  : isTwoPlayer
-                  ? `Sıra ${teamB.n}'da`
-                  : `Top karşı tarafta`,
-                nextTeam === 0 ? 'pass' : 'turnover'
-              );
-
-              applyTurnTransition(nextTeam, 'FREE_CHOICE', null);
-              evaluateMatchClockEnd();
-            }
-          }
-        } else {
-          physicsAccumulatorRef.current = 0;
-        }
-
-        // Bot Thinking Phase
-        if (g.phase === 'bot_thinking') {
-          g.waitTimer -= dt;
-          if (g.waitTimer <= 0) {
-            executeBotTurn();
-          }
-        }
-
-        // Bot Aiming Phase
-        if (g.phase === 'bot_aiming') {
-          if (!g.botAim) {
-            // Safety recovery if botAim was ever cleared unexpectedly
-            executeBotTurn();
-          } else {
-            g.botAim.timer -= dt;
-            if (g.botAim.timer <= 0) {
-              const aim = g.botAim;
-              g.botAim = null;
-              sound.playKick(0.75);
-
-              const botDisk = g.disks[aim.diskIdx];
-              const ball = g.disks[g.disks.length - 1];
-              const shooterId = botDisk.playerIndex ?? 0;
-              const role = ROLES[shooterId] || ROLES[0];
-              const distToBall = Math.hypot(botDisk.x - ball.x, botDisk.y - ball.y);
-              const inRadius = canPlayerControlBall(botDisk, ball, PASS_CONTACT_RADIUS);
-              const speed = Math.hypot(aim.vx, aim.vy) || 1;
-              const nx = aim.vx / speed;
-              const ny = aim.vy / speed;
-
-              g.lastShootingTeam = 1;
-              g.lastShooterPlayer = shooterId;
-              g.lastAimTargetTeammateDiskIdx =
-                aim.targetTeammateIdx !== undefined ? aim.targetTeammateIdx : -1;
-              g.ballEnteredTargetCaptureZone = false;
-              g.remainingActionsInTurn = 0;
-              g.shotResolved = false;
-              g.moveElapsedSeconds = 0;
-
-              const isBotPassAttempt =
-                g.passEnabled &&
-                aim.shotType === 'pass' &&
-                aim.targetTeammateIdx !== undefined &&
-                aim.targetTeammateIdx >= 0 &&
-                inRadius;
-              const targetTeammateDisk =
-                isBotPassAttempt && aim.targetTeammateIdx !== undefined
-                  ? g.disks[aim.targetTeammateIdx]
-                  : null;
-
-              if (isBotPassAttempt && targetTeammateDisk) {
-                // Direct Pass Execution for Bot Team
-                const kickOriginX = ball.x;
-                const kickOriginY = ball.y;
-                const toTmFromShooterX = targetTeammateDisk.x - botDisk.x;
-                const toTmFromShooterY = targetTeammateDisk.y - botDisk.y;
-                const distShooterToTm = Math.hypot(toTmFromShooterX, toTmFromShooterY) || 1;
-                const shooterToTmDirX = toTmFromShooterX / distShooterToTm;
-                const shooterToTmDirY = toTmFromShooterY / distShooterToTm;
-
-                const dxSB = ball.x - botDisk.x;
-                const dySB = ball.y - botDisk.y;
-                const projSB = dxSB * shooterToTmDirX + dySB * shooterToTmDirY;
-                if (projSB < botDisk.r + ball.r) {
-                  const placeDist = botDisk.r + ball.r + 2;
-                  ball.x = Math.max(
-                    PITCH_LEFT + ball.r,
-                    Math.min(PITCH_RIGHT - ball.r, botDisk.x + shooterToTmDirX * placeDist)
-                  );
-                  ball.y = Math.max(
-                    PITCH_TOP + ball.r,
-                    Math.min(PITCH_BOTTOM - ball.r, botDisk.y + shooterToTmDirY * placeDist)
-                  );
-                }
-
-                const toTmX = targetTeammateDisk.x - ball.x;
-                const toTmY = targetTeammateDisk.y - ball.y;
-                const distBallToTm = Math.hypot(toTmX, toTmY) || 1;
-                const passDirX = toTmX / distBallToTm;
-                const passDirY = toTmY / distBallToTm;
-
-                g.activeShotContext = {
-                  shotTeam: 1,
-                  shooterPlayerId: shooterId,
-                  shotType: 'pass',
-                  shooterWasInInteractionRadius: true,
-                  shooterTouchedBall: true,
-                  lastTouchTeam: 1,
-                  lastTouchPlayerId: shooterId,
-                  ballStartX: kickOriginX,
-                  ballStartY: kickOriginY,
-                  aimDirX: passDirX,
-                  aimDirY: passDirY,
-                  endlineHit: false,
-                  sidelineHit: false,
-                  extraShotAlreadyGranted: false,
-                  passDisabled: !g.passEnabled,
-                };
-
-                botDisk.vx = passDirX * 30;
-                botDisk.vy = passDirY * 30;
-                const passSpeed = Math.min(460, distBallToTm * 1.68 + 120);
-                ball.vx = passDirX * passSpeed;
-                ball.vy = passDirY * passSpeed;
-              } else {
-                const dxPB = ball.x - botDisk.x;
-                const dyPB = ball.y - botDisk.y;
-                const projOnAim = dxPB * nx + dyPB * ny;
-                const perpDistSq = Math.max(0, distToBall * distToBall - projOnAim * projOnAim);
-                const willNaturallyStrikeBall =
-                  projOnAim > 0 && perpDistSq <= Math.pow((botDisk.r + ball.r) * 0.55, 2);
-
-                const isCloseControlBotKick =
-                  g.passEnabled &&
-                  !willNaturallyStrikeBall &&
-                  ((g.turnMode === 'PASS_RECEIVER_ONLY' && inRadius) ||
-                    distToBall <= botDisk.r + ball.r + 14);
-
-                if (isCloseControlBotKick) {
-                  const kickStartX = ball.x;
-                  const kickStartY = ball.y;
-                  const placeDist = botDisk.r + ball.r + 1.5;
-                  ball.x = Math.max(
-                    PITCH_LEFT + ball.r,
-                    Math.min(PITCH_RIGHT - ball.r, botDisk.x + nx * placeDist)
-                  );
-                  ball.y = Math.max(
-                    PITCH_TOP + ball.r,
-                    Math.min(PITCH_BOTTOM - ball.r, botDisk.y + ny * placeDist)
-                  );
-
-                  g.activeShotContext = {
-                    shotTeam: 1,
-                    shooterPlayerId: shooterId,
-                    shotType: role.id === 1 ? 'clearance' : 'shot',
-                    shooterWasInInteractionRadius: true,
-                    shooterTouchedBall: true,
-                    lastTouchTeam: 1,
-                    lastTouchPlayerId: shooterId,
-                    ballStartX: kickStartX,
-                    ballStartY: kickStartY,
-                    aimDirX: nx,
-                    aimDirY: ny,
-                    endlineHit: false,
-                    sidelineHit: false,
-                    extraShotAlreadyGranted: false,
-                    passDisabled: !g.passEnabled,
-                  };
-
-                  const kickBallSpeed = Math.min(MAX_BALL_SPEED, speed * 0.96);
-                  ball.vx = nx * kickBallSpeed;
-                  ball.vy = ny * kickBallSpeed;
-                  botDisk.vx = nx * speed * 0.38;
-                  botDisk.vy = ny * speed * 0.38;
-                } else {
-                  g.activeShotContext = {
-                    shotTeam: 1,
-                    shooterPlayerId: shooterId,
-                    shotType: aim.shotType || (role.id === 1 ? 'clearance' : 'shot'),
-                    shooterWasInInteractionRadius: inRadius,
-                    shooterTouchedBall: false,
-                    lastTouchTeam: null,
-                    lastTouchPlayerId: null,
-                    ballStartX: ball.x,
-                    ballStartY: ball.y,
-                    aimDirX: nx,
-                    aimDirY: ny,
-                    endlineHit: false,
-                    sidelineHit: false,
-                    extraShotAlreadyGranted: false,
-                    passDisabled: !g.passEnabled,
-                  };
-
-                  botDisk.vx = aim.vx;
-                  botDisk.vy = aim.vy;
-                }
-              }
-
-              g.phase = 'move';
-              g.closingDefenderIndices = findClosestDefendersToBall(g.disks, 0, 2);
-
-              setStatusMessage('Top hareket halinde...');
-            }
-          }
-        } else if (g.phase === 'goal_pause') {
-          g.waitTimer -= dt;
-          if (g.waitTimer <= 0) {
-            setGoalBanner(null);
-            if (g.isExtraTime && g.score[0] !== g.score[1]) {
-              sound.playWhistle();
-              haptics.vibrateMatchEnd();
-              g.phase = 'end';
-              setStatusMessage('Altın Gol! Maç bitti.');
-              setTimeout(() => {
-                onMatchFinish({ scoreA: g.score[0], scoreB: g.score[1] });
-              }, 1800);
-              return;
-            }
-
-            g.disks = resetDisks(userFormation.positions, botFormation.positions);
-            applyTurnTransition(g.turn, 'FREE_CHOICE', null);
-            evaluateMatchClockEnd();
-          }
-        }
-
-        // Update particles
-        if (g.particles.length > 0) {
-          for (let i = 0; i < g.particles.length; i++) {
-            const p = g.particles[i];
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.vy += 220 * dt;
-            p.rotation += p.rotSpeed * dt;
-            p.life -= dt;
-          }
-          g.particles = g.particles.filter((p) => p.life > 0);
-        }
-
-        if (g.shake > 0) {
-          g.shake = Math.max(0, g.shake - dt * 2.2);
-        }
-
-        drawCanvas();
-
-        if (nowTime - lastDiagSyncRef.current > 180) {
-          lastDiagSyncRef.current = nowTime;
-          const ball = g.disks[g.disks.length - 1];
-          const ballSpeed = ball ? Math.round(Math.hypot(ball.vx, ball.vy)) : 0;
-          setDiagnosticData({
-            fps: Math.round(fpsSmoothingRef.current * 10) / 10,
-            frameDeltaMs: Math.round(rawDelta * 1000 * 10) / 10,
-            rAFRunning: isRafActiveRef.current,
-            rAFCount: rAFCountRef.current,
-            substepsThisFrame,
-            physicsAccumulatorMs: Math.round(physicsAccumulatorRef.current * 1000 * 10) / 10,
-            ballPos: ball ? { x: Math.round(ball.x), y: Math.round(ball.y) } : { x: 0, y: 0 },
-            ballSpeed,
-            phase: g.phase,
-            turn: g.turn,
-            lastError: lastErrorRef.current,
-            heartbeatTicks: heartbeatTicksRef.current,
-          });
-        }
-      } catch (err: unknown) {
-        lastErrorRef.current = err instanceof Error ? err.message : String(err);
       }
-    };
-
-    const loop = (time: number) => {
-      animIdRef.current = requestAnimationFrame(loop);
-      tickFrame(time);
-    };
-
-    animIdRef.current = requestAnimationFrame(loop);
-
-    // Watchdog fallback for Android WebView (respects pause & visibility state)
-    const watchdogInterval = setInterval(() => {
-      const g = gameStateRef.current;
-      if (document.hidden || g.isPaused || penaltyState?.active) return;
-      const now = performance.now();
-      const elapsedSinceLastTick = now - lastHeartbeatTimeRef.current;
-      if (elapsedSinceLastTick > 45 && (g.phase === 'move' || g.phase === 'bot_thinking')) {
-        heartbeatTicksRef.current++;
-        tickFrame(now);
-      }
-    }, 28);
+    });
+    ro.observe(container);
 
     return () => {
-      isRafActiveRef.current = false;
-      cancelAnimationFrame(animIdRef.current);
-      clearInterval(watchdogInterval);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleVisibilityChange);
-      window.removeEventListener('error', handleError);
-      window.removeEventListener('unhandledrejection', handleRejection);
+      ro.disconnect();
+      scene3D.dispose();
+      scene3DRef.current = null;
     };
-  }, [
-    isKnockout,
-    isTwoPlayer,
-    teamA.n,
-    teamB.n,
-    onMatchFinish,
-    penaltyState,
-    userFormation,
-    botFormation,
-    applyTurnTransition,
-    triggerToast,
-    difficulty,
-  ]);
+  }, [myTeam, oppTeam, teamSize]);
 
-  // Goal handler with guard against double-counting on the same frame
-  const handleGoal = (scoringTeam: number) => {
-    const g = gameStateRef.current;
-    if (g.phase !== 'move') return;
+  // Initialize audio & ambience
+  useEffect(() => {
+    const initial = loadSettings();
+    sound.isMuted = !initial.soundEnabled;
+    sound.isMusicMuted = !initial.musicEnabled;
+    sound.startAmbience();
+    sound.playWhistle(true);
+    return () => {
+      sound.stopAmbience();
+    };
+  }, []);
 
-    g.phase = 'goal_pause';
-    g.shotResolved = true;
-    g.drag = null;
-    g.botAim = null;
-    for (const d of g.disks) {
-      d.vx = 0;
-      d.vy = 0;
+  // Main Physics + 3D Render Loop
+  useEffect(() => {
+    if (isFreeKickModeRef.current) {
+      setupFreeKickAttempt(0);
+    } else {
+      setupPositions(0, 'MAC_BASLANGICI');
     }
 
-    sound.playGoal();
-    haptics.vibrateGoal();
-    g.shake = 1.2;
+    let animationFrameId: number;
+    let lastTime = performance.now();
 
-    const newScoreA = scoringTeam === 1 ? g.score[0] + 1 : g.score[0];
-    const newScoreB = scoringTeam === 2 ? g.score[1] + 1 : g.score[1];
-    g.score = [newScoreA, newScoreB];
-    setScore([newScoreA, newScoreB]);
-
-    const confettiColors = ['#ffd700', '#ffffff', teamA.c, teamB.c, '#22c55e', '#ef4444', '#38bdf8'];
-    for (let i = 0; i < 70; i++) {
-      g.particles.push({
-        x: CENTER_X + (Math.random() - 0.5) * 120,
-        y: scoringTeam === 1 ? PITCH_TOP + 15 : PITCH_BOTTOM - 15,
-        vx: (Math.random() - 0.5) * 550,
-        vy: (scoringTeam === 1 ? 1 : -1) * (180 + Math.random() * 380),
-        size: 5 + Math.random() * 4,
-        rotation: Math.random() * Math.PI * 2,
-        rotSpeed: (Math.random() - 0.5) * 10,
-        life: 2.0 + Math.random() * 0.6,
-        color: confettiColors[Math.floor(Math.random() * confettiColors.length)],
+    const triggerSummary = (myScore: number, oppScore: number, penScore?: [number, number]) => {
+      const g = gameRef.current;
+      g.phase = 'summary';
+      sound.playWhistle(true);
+      haptics.vibrateMatchEnd();
+      const mvp = computeMatchMVP(myScore, oppScore);
+      g.stats.mvpName = mvp.mvpName;
+      g.stats.mvpTeamName = mvp.mvpTeamName;
+      g.stats.mvpReason = mvp.mvpReason;
+      setSummaryData({
+        myScore,
+        oppScore,
+        stats: { ...g.stats, goalsList: [...g.stats.goalsList] },
+        penaltyScore: penScore,
       });
-    }
-
-    const scoringTeamIdx = scoringTeam === 1 ? 0 : 1;
-    const scoringName = scoringTeamIdx === 0 ? teamA.n : teamB.n;
-    const concedingName = scoringTeamIdx === 0 ? teamB.n : teamA.n;
-    const scorerPlayerIdx =
-      g.activeShotContext?.lastTouchTeam === scoringTeamIdx &&
-      g.activeShotContext?.lastTouchPlayerId !== null
-        ? g.activeShotContext.lastTouchPlayerId
-        : g.lastShooterPlayer;
-
-    setGoalBanner(scoringTeam === 1 ? `GOOOL! ${teamA.n}!` : `GOL! ${teamB.n}!`);
-
-    g.waitTimer = 2.2;
-    g.turn = scoringTeam === 1 ? 1 : 0; // Conceding team gets kickoff
-    setCurrentTurn(g.turn);
-    g.turnMode = 'FREE_CHOICE';
-    setTurnMode('FREE_CHOICE');
-    g.passReceiverPlayerIndex = null;
-    setPassReceiverPlayerIndex(null);
-  };
-
-  const botSimDisksRef = useRef<Disk[] | null>(null);
-
-  const executeBotTurn = () => {
-    const g = gameStateRef.current;
-    if (!botSimDisksRef.current || botSimDisksRef.current.length !== g.disks.length) {
-      botSimDisksRef.current = g.disks.map((d) => ({ ...d }));
-    }
-
-    const decision = computeAIDecision(
-      g.disks,
-      1,
-      difficulty,
-      teamB.r,
-      g.turnMode,
-      g.passReceiverPlayerIndex,
-      botSimDisksRef.current,
-      g.passEnabled
-    );
-
-    g.botAim = {
-      diskIdx: decision.diskIdx,
-      vx: decision.vx,
-      vy: decision.vy,
-      powerRatio: decision.powerRatio,
-      angle: decision.angle,
-      timer: decision.aimTime,
-      targetTeammateIdx: decision.targetTeammateIdx,
-      shotType: decision.shotType,
-      trajPoints: decision.trajPoints,
     };
-    g.phase = 'bot_aiming';
-    setStatusMessage(`Hamle sırası: ${teamB.n}`);
-  };
 
-  // Penalty Shootout logic
-  const triggerPenaltyShootout = () => {
-    setPenaltyState({
-      active: true,
-      scores: [0, 0],
-      history: [[], []],
-      isUserTurn: true,
-      message: 'Penaltı atışları başladı! İlk sen vuruyorsun.',
-      isFinished: false,
-    });
-  };
+    const handleGoal = (goalCode: 1 | 2) => {
+      // goalCode 1 = Team 0 scored in top goal; goalCode 2 = Team 1 scored in bottom goal
+      const scoringTeam: 0 | 1 = goalCode === 1 ? 0 : 1;
+      const tSize = teamSizeRef.current;
+      const g = gameRef.current;
+      g.score[scoringTeam] += 1;
+      g.lastScoringTeam = goalCode;
+      setScore([g.score[0], g.score[1]]);
+      g.phase = 'goal_pause';
+      // 4.5 seconds total: first 3.0s is 3D slow-motion replay following ball (C.11), last 1.5s is celebration
+      g.waitTimer = 4.5;
+      g.isDragging = false;
+      g.activeShotContext = null;
+      g.closingDefenderIndices = [];
+      g.cameraShake = 3.2;
 
-  const handlePenaltyShot = (targetZone: number) => {
-    if (!penaltyState || penaltyState.isFinished) return;
+      let scorerDiskIdx = g.lastScorerDiskIdx;
+      if (scoringTeam === 0 && (scorerDiskIdx < 0 || scorerDiskIdx >= tSize)) {
+        scorerDiskIdx = tSize - 1;
+      }
+      if (scoringTeam === 1 && (scorerDiskIdx < tSize || scorerDiskIdx >= tSize * 2)) {
+        scorerDiskIdx = tSize * 2 - 1;
+      }
+      goalScorerDiskIdxRef.current = scorerDiskIdx;
 
-    const isUserKicking = penaltyState.isUserTurn;
-    const keeperDiveZone = Math.floor(Math.random() * 6);
+      const slotList = scoringTeam === 0 ? mySlotsRef.current : oppSlotsRef.current;
+      const localIdx = scoringTeam === 0 ? scorerDiskIdx : scorerDiskIdx - tSize;
+      const scorerSlot = slotList[localIdx] || slotList[tSize - 1];
+      const matchMinute = formatFootballMatchMinute(
+        g.matchTimer,
+        totalMatchSecondsRef.current,
+        isExtraTimeRef.current
+      );
 
-    // Compare column (0: Sol, 1: Orta, 2: Sağ) and height so both shooter and goalkeeper have fair odds
-    const sameColumn = targetZone % 3 === keeperDiveZone % 3;
-    const exactMatch = targetZone === keeperDiveZone;
-    const isSaved = exactMatch ? Math.random() < 0.82 : sameColumn && Math.random() < 0.42;
-    const isMissed = !isSaved && Math.random() < 0.08;
-    const isGoal = !isSaved && !isMissed;
+      if (scoringTeam === 0) {
+        setMySlots((prev) =>
+          prev.map((s, idx) => (idx === localIdx ? { ...s, goals: s.goals + 1 } : s))
+        );
+      } else {
+        setOppSlots((prev) =>
+          prev.map((s, idx) => (idx === localIdx ? { ...s, goals: s.goals + 1 } : s))
+        );
+      }
 
-    if (isGoal) {
+      g.stats.goalsList.push({
+        teamIndex: scoringTeam,
+        playerName: scorerSlot.name,
+        jerseyNumber: scorerSlot.number,
+        minute: matchMinute,
+      });
+
+      goalReplayFramesRef.current = [...replayBufferRef.current];
+
+      const scoringTeamObj = scoringTeam === 0 ? myTeam : oppTeam;
+      const scoringPrimary =
+        scoringTeam === 0 ? resolvedKits.homePrimary : resolvedKits.awayPrimary;
+      const scoringSecondary =
+        scoringTeam === 0 ? resolvedKits.homeSecondary : resolvedKits.awaySecondary;
+      if (scene3DRef.current) {
+        scene3DRef.current.spawnGoalConfetti(goalCode, scoringPrimary, scoringSecondary);
+      }
+      setGoalBanner({
+        teamName: scoringTeamObj.n,
+        teamFlag: scoringTeamObj.f,
+        color: scoringPrimary,
+        scorerName: scorerSlot.name,
+        jerseyNumber: scorerSlot.number,
+        minute: matchMinute,
+        stage: 'replay',
+      });
+      setStatusMessage(
+        `⚽ GOL! ${scorerSlot.number} ${scorerSlot.name} (${matchMinute}) - ${scoringTeamObj.n}`
+      );
       sound.playGoal();
       haptics.vibrateGoal();
-    } else {
-      sound.playKick(0.8);
-    }
-
-    const newHist0 = [...penaltyState.history[0]];
-    const newHist1 = [...penaltyState.history[1]];
-
-    if (isUserKicking) {
-      newHist0.push(isGoal ? 1 : 0);
-    } else {
-      newHist1.push(isGoal ? 1 : 0);
-    }
-
-    const newScore0 = penaltyState.scores[0] + (isUserKicking && isGoal ? 1 : 0);
-    const newScore1 = penaltyState.scores[1] + (!isUserKicking && isGoal ? 1 : 0);
-
-    const shots0 = newHist0.length;
-    const shots1 = newHist1.length;
-
-    let finished = false;
-    if (shots0 >= 5 && shots1 >= 5) {
-      if (shots0 === shots1 && newScore0 !== newScore1) {
-        finished = true;
-      }
-    } else {
-      const rem0 = 5 - shots0;
-      const rem1 = 5 - shots1;
-      if (newScore0 > newScore1 + rem1 || newScore1 > newScore0 + rem0) {
-        finished = true;
-      }
-    }
-
-    const resultMessage = isUserKicking
-      ? isGoal
-        ? 'GOOOL! Harika bir vuruş!'
-        : isSaved
-        ? 'Kaleci kurtardı!'
-        : 'Top dışarı gitti!'
-      : isGoal
-      ? 'Rakip golü attı!'
-      : isSaved
-      ? 'Kurtardın! Harika refleks!'
-      : 'Rakip dışarı vurdu!';
-
-    setPenaltyState({
-      active: true,
-      scores: [newScore0, newScore1],
-      history: [newHist0, newHist1],
-      isUserTurn: !isUserKicking,
-      message: resultMessage,
-      isFinished: finished,
-    });
-  };
-
-  // Canvas drawing
-  const drawCanvas = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const g = gameStateRef.current;
-
-    ctx.save();
-
-    if (g.shake > 0) {
-      const trauma = g.shake * g.shake;
-      const ox = (Math.random() - 0.5) * 16 * trauma;
-      const oy = (Math.random() - 0.5) * 16 * trauma;
-      ctx.translate(ox, oy);
-    }
-
-    // 1. Blit pre-baked stadium background
-    if (bgCanvasRef.current) {
-      ctx.drawImage(bgCanvasRef.current, 0, 0);
-    } else {
-      ctx.fillStyle = '#164024';
-      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-    }
-
-    const ball = g.disks[g.disks.length - 1];
-
-    // Subtle INTERACTION_RADIUS ring around ball during human aim phase (only when pass is enabled)
-    if (g.passEnabled && g.phase === 'aim' && (g.turn === 0 || isTwoPlayer) && ball) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.arc(ball.x, ball.y, PASS_CONTACT_RADIUS, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 2. Shadows for all 17 disks
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
-    for (let i = 0; i < g.disks.length; i++) {
-      const d = g.disks[i];
-      ctx.beginPath();
-      ctx.arc(d.x + 3.5, d.y + 5.5, d.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 3. Render 16 Player Disks (8 User + 8 Bot)
-    for (let idx = 0; idx < g.disks.length; idx++) {
-      const d = g.disks[idx];
-      if (d.ball) continue;
-
-      const isUserTeam = idx < PLAYERS_PER_TEAM;
-      const diskTeamIdx = isUserTeam ? 0 : 1;
-      const isHumanControllableTeam = diskTeamIdx === 0 || (isTwoPlayer && diskTeamIdx === 1);
-      const isActiveHumanTurn = g.phase === 'aim' && g.turn === diskTeamIdx && isHumanControllableTeam;
-      const role = ROLES[d.playerIndex || 0] || ROLES[0];
-      const isSelected = isActiveHumanTurn && d.playerIndex === g.selectedPlayer;
-      const isPassHighlight = g.passEnabled && idx === g.passHighlightIndex;
-      const isPassTarget = g.passEnabled && isActiveHumanTurn && d.playerIndex === g.passTargetTeammateIdx;
-      const isPassReceiver =
-        g.passEnabled &&
-        isActiveHumanTurn &&
-        g.turnMode === 'PASS_RECEIVER_ONLY' &&
-        g.passReceiverPlayerIndex !== null &&
-        d.playerIndex === g.passReceiverPlayerIndex;
-      const isNearBall =
-        g.passEnabled && isActiveHumanTurn && ball && canPlayerControlBall(d, ball, PASS_CONTACT_RADIUS);
-      const teamColor = isUserTeam ? colorA : colorB;
-
-      // Subtle cyan control ring under teammates within PASS_CONTACT_RADIUS of the ball
-      if (isNearBall && !isSelected && !isPassReceiver) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 3.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Possession pulse expanding ring
-      if (g.possessionPulse && g.possessionPulse.diskIdx === idx) {
-        const progress = 1 - g.possessionPulse.timer / 1.6;
-        ctx.save();
-        ctx.strokeStyle = g.possessionPulse.color;
-        ctx.lineWidth = 3.5;
-        ctx.globalAlpha = Math.max(0, 1 - progress);
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 4 + progress * 26, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Two pressing defenders indicator
-      if (
-        g.phase === 'move' &&
-        g.activeShotContext?.shotType !== 'pass' &&
-        g.closingDefenderIndices.includes(idx)
-      ) {
-        ctx.save();
-        ctx.strokeStyle = '#f97316';
-        ctx.lineWidth = 3;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 7, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#f97316';
-        ctx.font = 'bold 8.5px ui-rounded, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('BASKI 🛡️', d.x, d.y - d.r - 9);
-        ctx.restore();
-      }
-
-      // Special highlight for PASS_RECEIVER_ONLY mode
-      if (isPassReceiver) {
-        ctx.save();
-        ctx.strokeStyle = '#10b981';
-        ctx.lineWidth = 5;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 7, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.fillStyle = '#10b981';
-        ctx.font = 'bold 9px ui-rounded, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('PASI ALAN ⚽', d.x, d.y - d.r - 10);
-        ctx.restore();
-      } else if (isPassTarget) {
-        ctx.strokeStyle = '#10b981';
-        ctx.lineWidth = 4.5;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 6, 0, Math.PI * 2);
-        ctx.stroke();
-      } else if (isPassHighlight) {
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 5;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 7, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Selected player glow ring
-      if (isSelected) {
-        ctx.save();
-        ctx.strokeStyle = '#facc15';
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 5.5, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r + 8.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
-      ctx.fillStyle = teamColor;
-      ctx.fill();
-      ctx.clip();
-
-      const stripeWidth = Math.round(d.r * 0.42);
-      ctx.fillStyle = isUserTeam ? 'rgba(255, 255, 255, 0.35)' : 'rgba(0, 0, 0, 0.25)';
-      ctx.fillRect(d.x - stripeWidth / 2, d.y - d.r, stripeWidth, d.r * 2);
-
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-      ctx.beginPath();
-      ctx.arc(d.x, d.y - d.r * 0.3, d.r * 0.85, 0, Math.PI);
-      ctx.fill();
-
-      ctx.restore();
-
-      // Rim with metallic broadcast finish
-      ctx.beginPath();
-      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
-      ctx.strokeStyle = isSelected ? '#ffffff' : '#0f172a';
-      ctx.lineWidth = role.id === 1 ? 3.5 : 2.5;
-      ctx.stroke();
-
-      // Inner subtle highlight ring
-      ctx.beginPath();
-      ctx.arc(d.x, d.y, Math.max(2, d.r - 2), 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      const isLightKit = teamColor === '#ffffff' || teamColor === '#f8fafc' || teamColor === '#facc15';
-      const numTextColor = isLightKit ? '#0f172a' : '#ffffff';
-      const tagTextColor = isLightKit ? '#b45309' : '#fde047';
-
-      ctx.fillStyle = numTextColor;
-      ctx.font = `900 ${role.id === 1 ? 14 : 12.5}px ui-rounded, system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`${role.number}`, d.x, d.y - 3);
-
-      ctx.font = '800 8.5px ui-rounded, system-ui, sans-serif';
-      ctx.fillStyle = tagTextColor;
-      ctx.fillText(role.shortName, d.x, d.y + 7.5);
-    }
-
-    // 4. Render Ball (Disk index 14) with 3D spherical shading & pentagon detail
-    const ballGrad = ctx.createRadialGradient(
-      ball.x - ball.r * 0.3,
-      ball.y - ball.r * 0.3,
-      1,
-      ball.x,
-      ball.y,
-      ball.r
-    );
-    ballGrad.addColorStop(0, '#ffffff');
-    ballGrad.addColorStop(0.75, '#f1f5f9');
-    ballGrad.addColorStop(1, '#cbd5e1');
-
-    ctx.beginPath();
-    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
-    ctx.fillStyle = ballGrad;
-    ctx.fill();
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 2.2;
-    ctx.stroke();
-
-    // Classic soccer center pentagon + seam spokes
-    ctx.fillStyle = '#0f172a';
-    ctx.beginPath();
-    ctx.arc(ball.x, ball.y, 3.3, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Subtle active ring around bot player during bot_aiming (without any 'Nişan Alıyor' text)
-    if (g.phase === 'bot_aiming' && g.botAim) {
-      const bDisk = g.disks[g.botAim.diskIdx];
-      if (bDisk) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(bDisk.x, bDisk.y, bDisk.r + 5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
-    // 5. User Aiming Slingshot & Trajectory Forecast
-    if (g.drag && g.phase === 'aim' && (g.turn === 0 || isTwoPlayer)) {
-      const activeDisk = g.disks[g.drag.playerIdx];
-      const role = ROLES[activeDisk.playerIndex || 0] || ROLES[0];
-
-      const dx = g.drag.startX - g.drag.currX;
-      const dy = g.drag.startY - g.drag.currY;
-      const pullDist = Math.hypot(dx, dy);
-
-      if (pullDist > 12) {
-        const pullClamped = Math.min(pullDist, MAX_PULL_DISTANCE);
-        const pullRatio = pullClamped / MAX_PULL_DISTANCE;
-        const nx = dx / pullDist;
-        const ny = dy / pullDist;
-
-        // If pass mode is enabled and shooter is within strike range of ball, draw PASS_MAX_DISTANCE range circle gently
-        if (
-          g.passEnabled &&
-          Math.hypot(activeDisk.x - ball.x, activeDisk.y - ball.y) <= Math.max(PASS_CONTACT_RADIUS, 65)
-        ) {
-          ctx.save();
-          ctx.strokeStyle = 'rgba(16, 185, 129, 0.18)';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([5, 5]);
-          ctx.beginPath();
-          ctx.arc(ball.x, ball.y, PASS_MAX_DISTANCE, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Slingshot pull band
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.moveTo(activeDisk.x, activeDisk.y);
-        ctx.lineTo(activeDisk.x - nx * pullClamped, activeDisk.y - ny * pullClamped);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(activeDisk.x - nx * pullClamped, activeDisk.y - ny * pullClamped, 7.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-
-        const trajMultiplier = role.precisionBonus ? 1.5 : 1.0;
-        const trajLen = (50 + pullRatio * 160) * trajMultiplier;
-        const hue = Math.max(0, 125 - pullRatio * 125);
-        const aimColor = `hsl(${hue}, 90%, 55%)`;
-
-        ctx.strokeStyle = aimColor;
-        ctx.lineWidth = role.precisionBonus ? 5 : 4.5;
-        ctx.setLineDash([3, 10]);
-        ctx.beginPath();
-        ctx.moveTo(activeDisk.x + nx * (activeDisk.r + 4), activeDisk.y + ny * (activeDisk.r + 4));
-        ctx.lineTo(activeDisk.x + nx * trajLen, activeDisk.y + ny * trajLen);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        const arrowX = activeDisk.x + nx * trajLen;
-        const arrowY = activeDisk.y + ny * trajLen;
-        ctx.fillStyle = aimColor;
-        ctx.beginPath();
-        ctx.moveTo(arrowX + nx * 12, arrowY + ny * 12);
-        ctx.lineTo(arrowX - ny * 8, arrowY + nx * 8);
-        ctx.lineTo(arrowX + ny * 8, arrowY - nx * 8);
-        ctx.closePath();
-        ctx.fill();
-
-        if (g.aimGuideEnabled) {
-          const estSpeed = 160 + pullRatio * 580;
-          const forecastPoints = calculateTrajectoryForecast(
-            activeDisk.x,
-            activeDisk.y,
-            nx * estSpeed,
-            ny * estSpeed,
-            activeDisk.r,
-            10,
-            0.028
-          );
-
-          ctx.fillStyle = aimColor;
-          for (let i = 0; i < forecastPoints.length; i++) {
-            const pt = forecastPoints[i];
-            ctx.beginPath();
-            ctx.arc(pt.x, pt.y, Math.max(1.5, 3.6 - i * 0.22), 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          // Ball Outgoing Direction & Bounce Guide when player will strike the ball
-          const distToBallNow = Math.hypot(activeDisk.x - ball.x, activeDisk.y - ball.y);
-          const isPassPreview = g.passEnabled && g.passTargetTeammateIdx >= 0 && distToBallNow <= Math.max(PASS_CONTACT_RADIUS, 65);
-          const dxPBNow = ball.x - activeDisk.x;
-          const dyPBNow = ball.y - activeDisk.y;
-          const projNow = dxPBNow * nx + dyPBNow * ny;
-          const perpSqNow = Math.max(0, distToBallNow * distToBallNow - projNow * projNow);
-          const willStrikeNaturallyNow =
-            projNow > 0 && perpSqNow <= Math.pow((activeDisk.r + ball.r) * 0.55, 2);
-          const isCloseControlKick =
-            g.passEnabled &&
-            !isPassPreview &&
-            !willStrikeNaturallyNow &&
-            ((g.turnMode === 'PASS_RECEIVER_ONLY' && distToBallNow <= PASS_CONTACT_RADIUS) ||
-              distToBallNow <= activeDisk.r + ball.r + 14);
-
-          let directDirX: number | undefined;
-          let directDirY: number | undefined;
-          if (isPassPreview) {
-            const tmOffset = g.turn === 1 ? PLAYERS_PER_TEAM : 0;
-            const tm = g.disks[tmOffset + g.passTargetTeammateIdx];
-            if (tm) {
-              const dxTm = tm.x - ball.x;
-              const dyTm = tm.y - ball.y;
-              const lenTm = Math.hypot(dxTm, dyTm) || 1;
-              directDirX = dxTm / lenTm;
-              directDirY = dyTm / lenTm;
-            }
-          }
-
-          const ballImpact = predictBallImpactDirection(
-            activeDisk,
-            ball,
-            nx,
-            ny,
-            pullRatio,
-            isPassPreview || isCloseControlKick,
-            directDirX,
-            directDirY
-          );
-
-          if (ballImpact.willHitBall) {
-            ctx.save();
-            // 1. Ghost impact outline showing where player disk strikes the ball
-            if (!isPassPreview && !isCloseControlKick) {
-              ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
-              ctx.lineWidth = 2;
-              ctx.setLineDash([3, 3]);
-              ctx.beginPath();
-              ctx.arc(ballImpact.impactPlayerX, ballImpact.impactPlayerY, activeDisk.r, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.setLineDash([]);
-            }
-
-            // 2. Ball outgoing direction ray + arrow head from ball center
-            const ballGuideLen = 75 + pullRatio * 145;
-            const ballEndX = ball.x + ballImpact.ballDirX * ballGuideLen;
-            const ballEndY = ball.y + ballImpact.ballDirY * ballGuideLen;
-
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 3.5;
-            ctx.setLineDash([6, 5]);
-            ctx.beginPath();
-            ctx.moveTo(
-              ball.x + ballImpact.ballDirX * (ball.r + 2),
-              ball.y + ballImpact.ballDirY * (ball.r + 2)
-            );
-            ctx.lineTo(ballEndX, ballEndY);
-            ctx.stroke();
-            ctx.setLineDash([]);
-
-            // Arrowhead on ball direction ray
-            ctx.fillStyle = '#38bdf8';
-            ctx.beginPath();
-            ctx.moveTo(ballEndX + ballImpact.ballDirX * 11, ballEndY + ballImpact.ballDirY * 11);
-            ctx.lineTo(ballEndX - ballImpact.ballDirY * 7, ballEndY + ballImpact.ballDirX * 7);
-            ctx.lineTo(ballEndX + ballImpact.ballDirY * 7, ballEndY - ballImpact.ballDirX * 7);
-            ctx.closePath();
-            ctx.fill();
-
-            // 3. Ball bounce trajectory dots
-            for (let i = 0; i < ballImpact.ballTrajectory.length; i++) {
-              const bPt = ballImpact.ballTrajectory[i];
-              ctx.fillStyle = `rgba(56, 189, 248, ${Math.max(0.25, 0.9 - i * 0.05)})`;
-              ctx.beginPath();
-              ctx.arc(bPt.x, bPt.y, Math.max(1.8, 4.2 - i * 0.18), 0, Math.PI * 2);
-              ctx.fill();
-            }
-            ctx.restore();
-          }
-        }
-
-        // Pass arrow indicator ONLY if shooter is in range and teammate is within PASS_MAX_DISTANCE
-        if (g.passEnabled && g.passTargetTeammateIdx >= 0) {
-          const tmOffset = g.turn === 1 ? PLAYERS_PER_TEAM : 0;
-          const tm = g.disks[tmOffset + g.passTargetTeammateIdx];
-          if (tm) {
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 3;
-            ctx.setLineDash([4, 4]);
-            ctx.beginPath();
-            ctx.moveTo(activeDisk.x, activeDisk.y);
-            ctx.lineTo(tm.x, tm.y);
-            ctx.stroke();
-            ctx.setLineDash([]);
-
-            ctx.fillStyle = '#10b981';
-            ctx.font = 'bold 10.5px ui-rounded, sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('🎯 PAS VER', (activeDisk.x + tm.x) / 2, (activeDisk.y + tm.y) / 2 - 10);
-          }
-        }
-
-        const isForwardHalf = g.turn === 0 ? activeDisk.y < CENTER_Y : activeDisk.y > CENTER_Y;
-        if (role.finishingBonus && isForwardHalf) {
-          ctx.fillStyle = '#f43f5e';
-          ctx.font = 'bold 11px ui-rounded, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('⚡ Bitirici Şut Bonusu!', activeDisk.x, activeDisk.y - activeDisk.r - 12);
-        }
-      }
-    }
-
-    // 6. Confetti particles
-    for (let i = 0; i < g.particles.length; i++) {
-      const p = g.particles[i];
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rotation);
-      ctx.fillStyle = p.color;
-      ctx.fillRect(-p.size / 2, -p.size / 3, p.size, p.size * 0.7);
-      ctx.restore();
-    }
-
-    ctx.restore();
-  };
-
-  const getCanvasCoords = (clientX: number, clientY: number): [number, number] => {
-    const canvas = canvasRef.current;
-    if (!canvas) return [0, 0];
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = WORLD_WIDTH / rect.width;
-    const scaleY = WORLD_HEIGHT / rect.height;
-    return [(clientX - rect.left) * scaleX, (clientY - rect.top) * scaleY];
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const g = gameStateRef.current;
-    const isHumanTurn = g.turn === 0 || (isTwoPlayer && g.turn === 1);
-    if (
-      g.phase !== 'aim' ||
-      !isHumanTurn ||
-      g.isPaused ||
-      penaltyState?.active ||
-      g.remainingActionsInTurn <= 0
-    ) {
-      return;
-    }
-
-    const [x, y] = getCanvasCoords(e.clientX, e.clientY);
-    const teamOffset = g.turn === 1 ? PLAYERS_PER_TEAM : 0;
-
-    let clickedPlayerIdx = -1;
-    let minDist = Infinity;
-    for (let i = 0; i < PLAYERS_PER_TEAM; i++) {
-      const disk = g.disks[teamOffset + i];
-      const dist = Math.hypot(disk.x - x, disk.y - y);
-      if (dist < minDist) {
-        minDist = dist;
-        clickedPlayerIdx = i;
-      }
-    }
-
-    if (minDist < 48 && clickedPlayerIdx !== -1) {
-      // If in PASS_RECEIVER_ONLY mode, only the designated pass receiver (who is within INTERACTION_RADIUS) can be selected!
-      if (!isPlayerSelectable(clickedPlayerIdx, g.turnMode, g.passReceiverPlayerIndex, g.disks, g.turn)) {
-        const recNo = ROLES[g.passReceiverPlayerIndex ?? 0]?.number ?? (g.passReceiverPlayerIndex ?? 0) + 1;
-        triggerToast(`Sıra pası alan oyuncuda (#${recNo})`, 'alert');
-        setStatusMessage(`⚠️ Sıra yalnızca pası alan oyuncuda (#${recNo})!`);
-        sound.playKick(0.2);
-        if (g.passReceiverPlayerIndex !== null) {
-          g.selectedPlayer = g.passReceiverPlayerIndex;
-          setSelectedPlayerIndex(g.passReceiverPlayerIndex);
-        }
-        return;
-      }
-
-      g.selectedPlayer = clickedPlayerIdx;
-      setSelectedPlayerIndex(clickedPlayerIdx);
-      sound.playSelection();
-    } else {
-      if (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== null) {
-        g.selectedPlayer = g.passReceiverPlayerIndex;
-        setSelectedPlayerIndex(g.passReceiverPlayerIndex);
-      }
-    }
-
-    g.drag = {
-      playerIdx: teamOffset + g.selectedPlayer,
-      startX: x,
-      startY: y,
-      currX: x,
-      currY: y,
     };
 
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
+    const advanceToNextTurn = (nextTeam: 0 | 1, customMessage?: string) => {
+      const g = gameRef.current;
+      const tSize = teamSizeRef.current;
+      g.turn = nextTeam;
+      g.turnMode = 'FREE_CHOICE';
+      g.passReceiverPlayerIndex = null;
+      g.extraShotGrantedThisTurn = false;
+      g.turnTimer = SHOT_CLOCK_SECONDS;
+      g.closingDefenderIndices = [];
+      setTurn(nextTeam);
+      lastDisplayedTurnTimeRef.current = SHOT_CLOCK_SECONDS;
+      setTurnTimeLeft(SHOT_CLOCK_SECONDS);
+      setArmedAbility(null);
+      armedAbilityRef.current = null;
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const g = gameStateRef.current;
-    if (!g.drag) return;
-    const [x, y] = getCanvasCoords(e.clientX, e.clientY);
-    g.drag.currX = x;
-    g.drag.currY = y;
+      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
 
-    const activeDisk = g.disks[g.drag.playerIdx];
-    const dx = g.drag.startX - x;
-    const dy = g.drag.startY - y;
-    const pullDist = Math.hypot(dx, dy);
-
-    if (g.passEnabled && pullDist > 16 && activeDisk) {
-      const nx = dx / pullDist;
-      const ny = dy / pullDist;
-      // Uses strict PASS_CONTACT_RADIUS + PASS_MAX_DISTANCE + directional angle validation
-      const validPassTarget = findValidPassTarget(
-        g.disks,
-        g.turn,
-        activeDisk.playerIndex ?? 0,
-        nx,
-        ny,
-        PASS_MAX_DISTANCE,
-        PASS_CONTACT_RADIUS
-      );
-      g.passTargetTeammateIdx = validPassTarget ? validPassTarget.playerIndex : -1;
-    } else {
-      g.passTargetTeammateIdx = -1;
-    }
-  };
-
-  const handlePointerUp = () => {
-    const g = gameStateRef.current;
-    if (!g.drag) return;
-
-    const drag = g.drag;
-    g.drag = null;
-    const currentPassTargetIdx = g.passTargetTeammateIdx;
-    g.passTargetTeammateIdx = -1;
-
-    const isHumanTurn = g.turn === 0 || (isTwoPlayer && g.turn === 1);
-    if (g.phase !== 'aim' || !isHumanTurn || g.remainingActionsInTurn <= 0) return;
-
-    const dx = drag.startX - drag.currX;
-    const dy = drag.startY - drag.currY;
-    const pullDist = Math.hypot(dx, dy);
-
-    if (pullDist > 14) {
-      const activeDisk = g.disks[drag.playerIdx];
-      const ball = g.disks[g.disks.length - 1];
-      const shootingTeam = g.turn;
-      const teamOffset = shootingTeam === 1 ? PLAYERS_PER_TEAM : 0;
-      const shooterPlayerIdx = activeDisk.playerIndex ?? 0;
-
-      if (!isPlayerSelectable(shooterPlayerIdx, g.turnMode, g.passReceiverPlayerIndex, g.disks, shootingTeam)) {
-        triggerToast('Sıra pası alan oyuncuda!', 'alert');
-        setStatusMessage('⚠️ Sıra yalnızca pası alan oyuncuda!');
-        if (g.passReceiverPlayerIndex !== null) {
-          g.selectedPlayer = g.passReceiverPlayerIndex;
-          setSelectedPlayerIndex(g.passReceiverPlayerIndex);
+      // Hard AI (difficulty === 2): Automatic substitution when a bot outfield player's stamina < 45%
+      if (!isTwoPlayerRef.current && activeDiff === 2 && subsRemainingBRef.current > 0) {
+        const tiredIdx = oppSlotsRef.current.findIndex((s, idx) => idx > 0 && s.stamina < 45);
+        if (tiredIdx > 0) {
+          const availableOpts = getBenchSubOptionsForTeamSize(tSize);
+          const subOpt = availableOpts.find(
+            (opt) =>
+              !usedSubIdsBRef.current.includes(opt.subId) &&
+              opt.targetRoleIndices.includes(tiredIdx)
+          );
+          if (subOpt) {
+            const outSlot = oppSlotsRef.current[tiredIdx];
+            const benchName = getFictionalPlayerName(oppTeam.id, 8 + subOpt.subId);
+            const nextUsed = [...usedSubIdsBRef.current, subOpt.subId];
+            usedSubIdsBRef.current = nextUsed;
+            subsRemainingBRef.current = Math.max(0, subsRemainingBRef.current - 1);
+            setUsedSubIdsB(nextUsed);
+            setSubsRemainingB(subsRemainingBRef.current);
+            setOppSlots((prev) =>
+              prev.map((slot, idx) =>
+                idx === tiredIdx
+                  ? {
+                      ...slot,
+                      name: benchName,
+                      number: subOpt.number,
+                      roleTitle: subOpt.roleLabel,
+                      stamina: 100,
+                      subbedIn: true,
+                      statsBonus: { ...subOpt.statsBonus },
+                    }
+                  : slot
+              )
+            );
+            if (scene3DRef.current) {
+              scene3DRef.current.updatePlayerJerseyNumber(tSize + tiredIdx, subOpt.number);
+            }
+            setPassBanner(
+              `🔄 ${oppTeam.n} Değişikliği: ${outSlot.number} ${outSlot.name} ➔ ${subOpt.number} ${benchName}`
+            );
+            setTimeout(() => setPassBanner(null), 2400);
+          }
         }
+      }
+
+      if (nextTeam === 0) {
+        g.phase = 'aim';
+        let activeIdx = selectedPlayerIdxRef.current;
+        if (!userManuallySelectedRef.current || activeIdx < 0 || activeIdx >= tSize) {
+          const closest = findClosestPlayerToBall(g.disks, 0);
+          activeIdx = closest ? closest.playerIndex : tSize - 1;
+          updateSelectedPlayer(activeIdx, false);
+        }
+        const slot = mySlotsRef.current[activeIdx];
+        if (isTwoPlayerRef.current) {
+          setPassBanner(STRINGS.matchHud.twoPlayerTurn1);
+          setTimeout(() => setPassBanner(null), 1500);
+        }
+        setStatusMessage(
+          customMessage ||
+            (isTwoPlayerRef.current
+              ? `${STRINGS.matchHud.twoPlayerTurn1} — Seçili: ${slot?.number ?? 9} ${slot?.name ?? ''}`
+              : `Sıra sizde! Seçili: ${slot?.number ?? 9} ${slot?.name ?? ''} (Başka oyuncuya dokunabilir veya vurabilirsiniz)`)
+        );
+      } else if (isTwoPlayerRef.current) {
+        // Local 2-Player mode: Team 1 is also controlled by human touch!
+        userManuallySelectedRef.current = false;
+        g.phase = 'aim';
+        const closest = findClosestPlayerToBall(g.disks, 1);
+        const activeIdx = closest ? closest.playerIndex : tSize - 1;
+        updateSelectedPlayer(activeIdx, false);
+        const slot = oppSlotsRef.current[activeIdx];
+        setPassBanner(STRINGS.matchHud.twoPlayerTurn2);
+        setTimeout(() => setPassBanner(null), 1500);
+        setStatusMessage(
+          customMessage ||
+            `${STRINGS.matchHud.twoPlayerTurn2} — Seçili: ${slot?.number ?? 9} ${slot?.name ?? ''}`
+        );
+      } else {
+        // Possession switched to bot opponent
+        userManuallySelectedRef.current = false;
+        g.phase = 'bot_thinking';
+        g.waitTimer = activeDiff === 0 ? 0.75 : activeDiff === 1 ? 0.55 : 0.42;
+        setStatusMessage(customMessage || `${oppTeam.n} hamle düşünüyor...`);
+      }
+    };
+
+    const prepareBotAim = () => {
+      const g = gameRef.current;
+      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+      const decision = computeAIDecision(
+        g.disks,
+        1,
+        activeDiff,
+        oppTeam.r,
+        g.turnMode,
+        g.passReceiverPlayerIndex,
+        undefined,
+        passModeRef.current,
+        oppFormationRef.current.style
+      );
+      g.botDecision = decision;
+      g.phase = 'bot_aiming';
+      g.waitTimer = 0.28;
+    };
+
+    const executeBotShot = () => {
+      const g = gameRef.current;
+      const decision = g.botDecision;
+      if (!decision) {
+        advanceToNextTurn(0);
         return;
       }
 
-      const role = ROLES[shooterPlayerIdx] || ROLES[0];
-      const power = calculateShotPower(pullDist, role.id, activeDisk.y, shootingTeam);
+      const shooterDisk = g.disks[decision.diskIdx];
+      const ball = g.disks[g.disks.length - 1];
+      if (!shooterDisk || !ball) {
+        advanceToNextTurn(0);
+        return;
+      }
 
-      const nx = dx / pullDist;
-      const ny = dy / pullDist;
-      const distToBall = Math.hypot(activeDisk.x - ball.x, activeDisk.y - ball.y);
-      const shooterInRadius = distToBall <= Math.max(PASS_CONTACT_RADIUS, 65);
+      // Save safe pre-shot positions of all outfield players currently outside both penalty boxes
+      saveOutfieldSafePositions(g.disks);
 
-      sound.playKick(Math.min(1, pullDist / MAX_PULL_DISTANCE));
+      const oppSlot = oppSlotsRef.current[decision.playerIndex];
+      const botStamina = oppSlot?.stamina ?? 100;
+      const oppStats = getPlayerEffectiveStats(
+        decision.playerIndex,
+        oppTeam.r,
+        botStamina,
+        teamSizeRef.current,
+        oppSlot?.statsBonus
+      );
+      const staminaTierMult = getStaminaPowerMultiplier(botStamina);
+      const statBoost = (0.88 + ((oppStats.shoot + oppStats.pass) / 200) * 0.22) * staminaTierMult;
 
-      const isPassAttempt = g.passEnabled && currentPassTargetIdx >= 0 && shooterInRadius;
-      const targetTeammateDisk = isPassAttempt ? g.disks[teamOffset + currentPassTargetIdx] : null;
+      const shooterInRadius = canPlayerControlBall(shooterDisk, ball, PASS_CONTACT_RADIUS);
+      const speed = Math.hypot(decision.vx, decision.vy) || 1;
+      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+      const isBotClutchTime =
+        activeDiff === 2 && g.matchTimer <= 45 && g.score[1] <= g.score[0];
 
-      g.lastShootingTeam = shootingTeam;
-      g.lastShooterPlayer = shooterPlayerIdx;
-      g.lastAimTargetTeammateDiskIdx = isPassAttempt ? teamOffset + currentPassTargetIdx : -1;
-      g.ballEnteredTargetCaptureZone = false;
-      g.remainingActionsInTurn = 0; // Decrement turn counter so same shot can never fire twice
-      g.shotResolved = false;
-      g.moveElapsedSeconds = 0;
+      let botActiveAbility: ActiveAbilityId | undefined = undefined;
 
-      if (isPassAttempt && targetTeammateDisk) {
-        // Direct Pass Assist: User aimed directly at a teammate (🎯 PAS VER)
-        const kickOriginX = ball.x;
-        const kickOriginY = ball.y;
-        const toTmFromShooterX = targetTeammateDisk.x - activeDisk.x;
-        const toTmFromShooterY = targetTeammateDisk.y - activeDisk.y;
-        const distShooterToTm = Math.hypot(toTmFromShooterX, toTmFromShooterY) || 1;
-        const shooterToTmDirX = toTmFromShooterX / distShooterToTm;
-        const shooterToTmDirY = toTmFromShooterY / distShooterToTm;
-
-        // Ensure ball is on the side of activeDisk facing targetTeammateDisk so shooter never blocks own pass
-        const dxSB = ball.x - activeDisk.x;
-        const dySB = ball.y - activeDisk.y;
-        const projSB = dxSB * shooterToTmDirX + dySB * shooterToTmDirY;
-        if (projSB < activeDisk.r + ball.r) {
-          const placeDist = activeDisk.r + ball.r + 2;
-          ball.x = Math.max(
-            PITCH_LEFT + ball.r,
-            Math.min(PITCH_RIGHT - ball.r, activeDisk.x + shooterToTmDirX * placeDist)
-          );
-          ball.y = Math.max(
-            PITCH_TOP + ball.r,
-            Math.min(PITCH_BOTTOM - ball.r, activeDisk.y + shooterToTmDirY * placeDist)
-          );
+      if (decision.shotType === 'pass' && decision.targetTeammateIdx >= 0 && shooterInRadius) {
+        if (isBotClutchTime && !usedAbilitiesRef.current[1].curved_pass) {
+          botActiveAbility = 'curved_pass';
+          setUsedAbilities((prev) => ({
+            ...prev,
+            1: { ...prev[1], curved_pass: true },
+          }));
+          setPassBanner(`🌀 ${oppTeam.n} Özel Yetenek: ${STRINGS.abilities.curvedPassName}!`);
+          setTimeout(() => setPassBanner(null), 2000);
         }
 
-        const toTmX = targetTeammateDisk.x - ball.x;
-        const toTmY = targetTeammateDisk.y - ball.y;
+        const targetTm = g.disks[decision.targetTeammateIdx];
+        const kickOriginX = ball.x;
+        const kickOriginY = ball.y;
+        const toTmX = targetTm.x - ball.x;
+        const toTmY = targetTm.y - ball.y;
         const distBallToTm = Math.hypot(toTmX, toTmY) || 1;
         const passDirX = toTmX / distBallToTm;
         const passDirY = toTmY / distBallToTm;
 
         g.activeShotContext = {
-          shotTeam: shootingTeam,
-          shooterPlayerId: shooterPlayerIdx,
+          shotTeam: 1,
+          shooterPlayerId: decision.playerIndex,
           shotType: 'pass',
           shooterWasInInteractionRadius: true,
           shooterTouchedBall: true,
-          lastTouchTeam: shootingTeam,
-          lastTouchPlayerId: shooterPlayerIdx,
+          lastTouchTeam: 1,
+          lastTouchPlayerId: decision.playerIndex,
           ballStartX: kickOriginX,
           ballStartY: kickOriginY,
           aimDirX: passDirX,
           aimDirY: passDirY,
-          endlineHit: false,
-          sidelineHit: false,
-          extraShotAlreadyGranted: false,
-          passDisabled: !g.passEnabled,
+          extraShotAlreadyGranted: g.extraShotGrantedThisTurn,
+          passDisabled: !passModeRef.current,
+          activeAbility: botActiveAbility,
         };
 
-        activeDisk.vx = passDirX * 30;
-        activeDisk.vy = passDirY * 30;
-
-        const passSpeed = Math.min(460, distBallToTm * 1.68 + 120);
+        shooterDisk.vx = passDirX * 30;
+        shooterDisk.vy = passDirY * 30;
+        const passSpeed = Math.min(620, distBallToTm * 1.85 + 140) * statBoost;
         ball.vx = passDirX * passSpeed;
         ball.vy = passDirY * passSpeed;
+        if (botActiveAbility === 'curved_pass') {
+          ball.spin = targetTm.x >= ball.x ? 1.45 : -1.45;
+        }
       } else {
-        // Shot or manual kick along (nx, ny)
-        const dxPB = ball.x - activeDisk.x;
-        const dyPB = ball.y - activeDisk.y;
-        const projOnAim = dxPB * nx + dyPB * ny;
-        const perpDistSq = Math.max(0, distToBall * distToBall - projOnAim * projOnAim);
-        const willNaturallyStrikeBall =
-          projOnAim > 0 && perpDistSq <= Math.pow((activeDisk.r + ball.r) * 0.55, 2);
+        if (
+          isBotClutchTime &&
+          decision.shotType === 'shot' &&
+          !usedAbilitiesRef.current[1].super_shot
+        ) {
+          botActiveAbility = 'super_shot';
+          setUsedAbilities((prev) => ({
+            ...prev,
+            1: { ...prev[1], super_shot: true },
+          }));
+          setPassBanner(`🚀 ${oppTeam.n} Özel Yetenek: ${STRINGS.abilities.superShotName}!`);
+          setTimeout(() => setPassBanner(null), 2000);
+        }
 
-        const isCloseControlKick =
-          g.passEnabled &&
-          !willNaturallyStrikeBall &&
-          ((g.turnMode === 'PASS_RECEIVER_ONLY' && distToBall <= PASS_CONTACT_RADIUS) ||
-            distToBall <= activeDisk.r + ball.r + 14);
+        let dirX = decision.vx / speed;
+        let dirY = decision.vy / speed;
+        if (botStamina < 40) {
+          const jitter = (Math.random() - 0.5) * 0.11;
+          const cosJ = Math.cos(jitter);
+          const sinJ = Math.sin(jitter);
+          const jx = dirX * cosJ - dirY * sinJ;
+          const jy = dirX * sinJ + dirY * cosJ;
+          dirX = jx;
+          dirY = jy;
+        }
 
-        if (isCloseControlKick) {
-          // Player has the ball under control at their feet (after receiving a pass or standing at the ball)
-          // and is kicking toward (nx, ny) without needing to lock onto 🎯 PAS VER!
-          const kickStartX = ball.x;
-          const kickStartY = ball.y;
-          const placeDist = activeDisk.r + ball.r + 1.5;
-          ball.x = Math.max(
-            PITCH_LEFT + ball.r,
-            Math.min(PITCH_RIGHT - ball.r, activeDisk.x + nx * placeDist)
+        g.activeShotContext = {
+          shotTeam: 1,
+          shooterPlayerId: decision.playerIndex,
+          shotType: decision.shotType,
+          shooterWasInInteractionRadius: shooterInRadius,
+          shooterTouchedBall: false,
+          lastTouchTeam: null,
+          lastTouchPlayerId: null,
+          ballStartX: ball.x,
+          ballStartY: ball.y,
+          aimDirX: dirX,
+          aimDirY: dirY,
+          extraShotAlreadyGranted: g.extraShotGrantedThisTurn,
+          passDisabled: !passModeRef.current,
+          activeAbility: botActiveAbility,
+        };
+
+        const superMult = botActiveAbility === 'super_shot' ? 1.32 : 1.0;
+        shooterDisk.vx = dirX * speed * statBoost * superMult;
+        shooterDisk.vy = dirY * speed * statBoost * superMult;
+      }
+
+      // Active shooter loses -7 stamina, non-acting teammates passively recover +2 stamina
+      setOppSlots((prev) =>
+        prev.map((s, idx) => {
+          if (idx === decision.playerIndex) {
+            return { ...s, stamina: Math.max(20, s.stamina - 7) };
+          }
+          return { ...s, stamina: Math.min(100, s.stamina + 2) };
+        })
+      );
+
+      g.stats.shotsB += 1;
+      g.lastScorerDiskIdx = decision.diskIdx;
+      g.shotResolved = false;
+      g.closingDefenderIndices = [];
+      g.physicsAccumulator = 0;
+
+      if (decision.shotType === 'pass') {
+        setStatusMessage(`⚡ ${oppTeam.n} (${oppFormationRef.current.shortLabel}) pas oyunu kuruyor!`);
+      } else {
+        setStatusMessage(`🔥 ${oppTeam.n} kaleye şut çekti!`);
+      }
+
+      sound.playKick(botActiveAbility === 'super_shot' ? 1.0 : 0.8);
+      g.botDecision = null;
+      g.phase = 'move';
+    };
+
+    const startNextPenaltyKick = (
+      kickingTeam: 0 | 1,
+      roundNum: number,
+      myPenScore: number,
+      oppPenScore: number,
+      historyA: ('goal' | 'miss')[],
+      historyB: ('goal' | 'miss')[],
+      bannerText?: string
+    ) => {
+      const g = gameRef.current;
+      const tSize = teamSizeRef.current;
+      const setup = setupPenaltyKickDisks(g.disks, kickingTeam, tSize - 1);
+      g.turn = kickingTeam;
+      g.turnMode = 'FREE_CHOICE';
+      g.passReceiverPlayerIndex = null;
+      g.extraShotGrantedThisTurn = false;
+      g.turnTimer = 10;
+      g.isDragging = false;
+      g.activeShotContext = null;
+      g.shotResolved = false;
+      g.closingDefenderIndices = [];
+      g.penaltyMoveElapsed = 0;
+      g.physicsAccumulator = 0;
+      g.phase = 'penalty_aim';
+
+      setTurn(kickingTeam);
+      setTurnTimeLeft(10);
+
+      const isHumanKicker = kickingTeam === 0 || isTwoPlayerRef.current;
+      if (isHumanKicker) {
+        g.penaltyBotShotTimer = 0;
+        const shooterLocalIdx = Math.max(1, setup.shooterDiskIdx - kickingTeam * tSize);
+        updateSelectedPlayer(shooterLocalIdx, true);
+      } else {
+        // AI is shooting against human keeper: allow user to slide keeper along goal line or pick a corner!
+        g.penaltyBotShotTimer = 1.45;
+      }
+
+      const defaultPrompt = isHumanKicker
+        ? isTwoPlayerRef.current
+          ? `1. Aşama: ${kickingTeam === 0 ? myTeam.n : oppTeam.n} vuruş yönünü ve gücünü seçiyor (Gizli Nişan)`
+          : STRINGS.penalties.shooterPrompt
+        : STRINGS.penalties.keeperPrompt;
+
+      const nextPenState: PenaltyShootoutState = {
+        active: true,
+        round: roundNum,
+        kickingTeam,
+        myPenScore,
+        oppPenScore,
+        historyA,
+        historyB,
+        lastResultText: bannerText || defaultPrompt,
+        stage: 'shooter_aim',
+        lockedShot: null,
+      };
+      penaltyStateRef.current = nextPenState;
+      setPenaltyState(nextPenState);
+      setStatusMessage(
+        `🎯 TUR ${roundNum}/5 — ${
+          kickingTeam === 0 ? myTeam.n : oppTeam.n
+        } penaltı kullanıyor! (${myPenScore}-${oppPenScore})`
+      );
+    };
+
+    const resolvePenaltyKickOutcome = (scored: boolean, reasonText: string) => {
+      const g = gameRef.current;
+      const pen = penaltyStateRef.current;
+      if (!pen) return;
+
+      g.isDragging = false;
+      g.activeShotContext = null;
+      g.phase = 'penalty_result';
+      g.waitTimer = 1.35;
+
+      const isTeam0Kick = pen.kickingTeam === 0;
+      const nextMyScore = pen.myPenScore + (isTeam0Kick && scored ? 1 : 0);
+      const nextOppScore = pen.oppPenScore + (!isTeam0Kick && scored ? 1 : 0);
+      const nextHistoryA = isTeam0Kick
+        ? [...pen.historyA, scored ? ('goal' as const) : ('miss' as const)]
+        : pen.historyA;
+      const nextHistoryB = !isTeam0Kick
+        ? [...pen.historyB, scored ? ('goal' as const) : ('miss' as const)]
+        : pen.historyB;
+
+      if (scored) {
+        sound.playGoal();
+        haptics.vibrateGoal();
+        g.cameraShake = 3.0;
+      } else {
+        sound.playSave();
+        haptics.vibrateSave();
+      }
+
+      const updatedPen: PenaltyShootoutState = {
+        ...pen,
+        myPenScore: nextMyScore,
+        oppPenScore: nextOppScore,
+        historyA: nextHistoryA,
+        historyB: nextHistoryB,
+        lastResultText: reasonText,
+        stage: 'moving',
+        lockedShot: null,
+      };
+      penaltyStateRef.current = updatedPen;
+      setPenaltyState(updatedPen);
+      setStatusMessage(reasonText);
+    };
+
+    const updateLoop = (dt: number) => {
+      const g = gameRef.current;
+      const tSize = teamSizeRef.current;
+
+      if (isPausedRef.current || g.phase === 'halftime_pause') {
+        g.physicsAccumulator = 0;
+        g.replaySampleAccumulator = 0;
+        g.hitstopTimer = 0;
+        return;
+      }
+
+      if (g.cameraShake > 0) {
+        g.cameraShake = Math.max(0, g.cameraShake - dt * 22);
+      }
+
+      // "🎯 Frikik & Hedef" Mode Dedicated Update Loop
+      if (isFreeKickModeRef.current) {
+        const curIdx = freeKickShotIdxRef.current;
+        const scenario = FREE_KICK_SCENARIOS[curIdx % FREE_KICK_SCENARIOS.length];
+        const meta = freeKickAttemptMetaRef.current;
+        const ball = g.disks[g.disks.length - 1];
+        const oppKeeper = g.disks[tSize];
+
+        // Gentle goalkeeper lateral patrol inside the goal mouth so keeper can save central/unplaced shots
+        if (oppKeeper && (g.phase === 'aim' || g.phase === 'move')) {
+          const patrolOffset = Math.sin(performance.now() * 0.0028) * 28;
+          const targetKeeperX =
+            g.phase === 'move' && ball && ball.vy < -40
+              ? Math.max(GOAL_LEFT + 22, Math.min(GOAL_RIGHT - 22, CENTER_X + (ball.x - CENTER_X) * 0.45))
+              : CENTER_X + patrolOffset;
+          const kDx = targetKeeperX - oppKeeper.x;
+          oppKeeper.x += Math.sign(kDx) * Math.min(Math.abs(kDx), 125 * dt);
+          oppKeeper.y = PITCH_TOP + 22;
+        }
+
+        const finishFreeKickAttempt = (scoredGoal: boolean) => {
+          if (meta.resolving) return;
+          meta.resolving = true;
+
+          let nextScore = freeKickScoreRef.current;
+          let nextStreak = freeKickStreakRef.current;
+          let nextGoals = freeKickGoalsRef.current;
+          let nextTargets = freeKickTargetHitsRef.current;
+
+          if (scoredGoal) {
+            nextStreak += 1;
+            nextGoals += 1;
+            if (meta.targetHit) {
+              nextTargets += 1;
+            }
+            const comboMult =
+              nextStreak === 1 ? 1 : nextStreak === 2 ? 1.5 : nextStreak === 3 ? 2 : 3;
+            const basePts = meta.targetHit ? 250 : 100;
+            const postBonus = meta.postHit ? 50 : 0;
+            const earned = Math.round((basePts + postBonus) * comboMult);
+            nextScore += earned;
+
+            freeKickScoreRef.current = nextScore;
+            freeKickStreakRef.current = nextStreak;
+            freeKickGoalsRef.current = nextGoals;
+            freeKickTargetHitsRef.current = nextTargets;
+
+            setFreeKickScore(nextScore);
+            setFreeKickStreak(nextStreak);
+            setFreeKickGoals(nextGoals);
+            setFreeKickTargetHits(nextTargets);
+            setScore([nextGoals, 0]);
+
+            if (nextScore > freeKickHighScoreRef.current) {
+              freeKickHighScoreRef.current = nextScore;
+              setFreeKickHighScore(nextScore);
+              setFreeKickNewRecord(true);
+              try {
+                localStorage.setItem(FREE_KICK_HIGHSCORE_KEY, String(nextScore));
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
+
+            const tags: string[] = [];
+            if (meta.targetHit) tags.push("🎯 90'A İSABET (+250)");
+            else tags.push('⚽ GOL (+100)');
+            if (meta.postHit) tags.push('🥅 DİREKTEN GİRDİ (+50)');
+            if (comboMult > 1) tags.push(`🔥 x${comboMult} KOMBO`);
+
+            const bannerMsg = `${tags.join(' • ')} ➔ +${earned} PUAN!`;
+            setPassBanner(bannerMsg);
+            setStatusMessage(bannerMsg);
+            sound.playGoal();
+            haptics.vibrateGoal();
+            g.cameraShake = 3.2;
+            if (scene3DRef.current) {
+              scene3DRef.current.spawnGoalConfetti(
+                1,
+                resolvedKits.homePrimary,
+                resolvedKits.homeSecondary
+              );
+            }
+          } else {
+            nextStreak = 0;
+            freeKickStreakRef.current = 0;
+            setFreeKickStreak(0);
+            setPassBanner('❌ Kaçtı! Kombo sıfırlandı (x1)');
+            setStatusMessage('❌ Atış gol olmadı — Sıradaki frikik hazırlanıyor...');
+            sound.playSave();
+          }
+
+          g.phase = 'goal_pause';
+          g.waitTimer = scoredGoal ? 1.55 : 1.05;
+        };
+
+        if (g.phase === 'aim') {
+          g.turnTimer -= dt;
+          const nextSec = Math.max(0, Math.ceil(g.turnTimer));
+          if (nextSec !== lastDisplayedTurnTimeRef.current) {
+            lastDisplayedTurnTimeRef.current = nextSec;
+            setTurnTimeLeft(nextSec);
+          }
+          if (g.turnTimer <= 0) {
+            g.isDragging = false;
+            finishFreeKickAttempt(false);
+          }
+          return;
+        }
+
+        if (g.phase === 'move') {
+          meta.moveElapsed += dt;
+          if (g.hitstopTimer > 0) {
+            g.hitstopTimer = Math.max(0, g.hitstopTimer - dt);
+            return;
+          }
+
+          g.physicsAccumulator = Math.min(
+            g.physicsAccumulator + dt,
+            PHYSICS_DT * MAX_SUBSTEPS
           );
-          ball.y = Math.max(
-            PITCH_TOP + ball.r,
-            Math.min(PITCH_BOTTOM - ball.r, activeDisk.y + ny * placeDist)
+          let topGoalScored = false;
+          let steps = 0;
+
+          while (g.physicsAccumulator >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
+            g.physicsAccumulator -= PHYSICS_DT;
+            steps++;
+            const res = physicsStep(g.disks, PHYSICS_DT, g.activeShotContext);
+
+            if (res.postHit) {
+              meta.postHit = true;
+              sound.playPost();
+              g.hitstopTimer = 0.035;
+              g.cameraShake = Math.max(g.cameraShake, 2.6);
+            } else if (res.highestCollisionImpulse > 320) {
+              g.hitstopTimer = 0.035;
+              g.cameraShake = Math.max(g.cameraShake, 2.3);
+            }
+
+            if (res.keeperSave) {
+              sound.playSave();
+              haptics.vibrateSave();
+            }
+
+            // Check if the ball passes through the 3D Target Ring near the top goal line
+            if (
+              ball &&
+              !meta.targetHit &&
+              ball.y <= PITCH_TOP + 18 &&
+              ball.x >= GOAL_LEFT &&
+              ball.x <= GOAL_RIGHT
+            ) {
+              const distX = Math.abs(ball.x - scenario.targetX);
+              const ballHeight = (ball.z ?? 0) + ball.r;
+              const distZ = Math.abs(ballHeight - scenario.targetZHeight);
+              if (distX <= 23 && distZ <= 19) {
+                meta.targetHit = true;
+                if (scene3DRef.current) {
+                  scene3DRef.current.spawnImpactParticles(scenario.targetX, PITCH_TOP, 0x22d3ee);
+                }
+              }
+            }
+
+            if (res.goal === 1) {
+              topGoalScored = true;
+              break;
+            }
+            if (g.hitstopTimer > 0) {
+              break;
+            }
+          }
+
+          if (topGoalScored) {
+            finishFreeKickAttempt(true);
+            return;
+          }
+
+          const stoppedOrOut =
+            !areDisksMoving(g.disks) ||
+            meta.moveElapsed > 3.1 ||
+            (ball && meta.moveElapsed > 0.35 && ball.y > 380 && ball.vy >= 0);
+
+          if (stoppedOrOut && meta.moveElapsed > 0.2) {
+            finishFreeKickAttempt(false);
+          }
+          return;
+        }
+
+        if (g.phase === 'goal_pause') {
+          g.waitTimer -= dt;
+          if (g.waitTimer <= 0) {
+            setPassBanner(null);
+            setGoalBanner(null);
+            const nextShotIdx = freeKickShotIdxRef.current + 1;
+            if (nextShotIdx >= 10) {
+              g.phase = 'summary';
+              sound.playWhistle(true);
+              setFreeKickSummaryOpen(true);
+            } else {
+              freeKickShotIdxRef.current = nextShotIdx;
+              setFreeKickShotIdx(nextShotIdx);
+              setupFreeKickAttempt(nextShotIdx);
+            }
+          }
+          return;
+        }
+
+        return;
+      }
+
+      // Match Clock, Goalkeeper Stuck Ball Auto-Clearance & Wall Stuck Ball Nudge
+      if (
+        g.phase === 'aim' ||
+        g.phase === 'move' ||
+        g.phase === 'bot_thinking' ||
+        g.phase === 'bot_aiming'
+      ) {
+        g.matchTimer = Math.max(0, g.matchTimer - dt);
+        const nextMatchSec = Math.ceil(g.matchTimer);
+        if (nextMatchSec !== lastDisplayedMatchTimeRef.current) {
+          lastDisplayedMatchTimeRef.current = nextMatchSec;
+          setMatchTimeLeft(nextMatchSec);
+        }
+
+        const ball = g.disks[g.disks.length - 1];
+        if (ball) {
+          if (g.turn === 0 || ball.y < CENTER_Y) {
+            g.stats.possessionA += dt;
+          } else {
+            g.stats.possessionB += dt;
+          }
+
+          g.gkStuckTimer = 0;
+
+          // Corner / Wall Stuck Ball Detection (only when not actively aiming/dragging)
+          if (!g.isDragging && g.phase !== 'aim') {
+            const bSpd = Math.hypot(ball.vx, ball.vy);
+            const movedFromAnchor = Math.hypot(
+              ball.x - g.wallStuckAnchorX,
+              ball.y - g.wallStuckAnchorY
+            );
+            if (isBallNearWallOrCorner(ball, 20) && bSpd < 18 && movedFromAnchor < 5) {
+              g.wallStuckTimer += dt;
+              if (g.wallStuckTimer >= 2.3) {
+                g.wallStuckTimer = 0;
+                if (nudgeStuckWallBall(g.disks)) {
+                  g.wallStuckAnchorX = ball.x;
+                  g.wallStuckAnchorY = ball.y;
+                }
+              }
+            } else {
+              g.wallStuckTimer = 0;
+              g.wallStuckAnchorX = ball.x;
+              g.wallStuckAnchorY = ball.y;
+            }
+          }
+
+          // If the ball was cleared by GK or gently nudged while waiting in 'bot_thinking', step fixed physics
+          if (g.phase !== 'move' && g.phase !== 'aim' && (ball.vx !== 0 || ball.vy !== 0)) {
+            physicsStep(g.disks, PHYSICS_DT, null);
+          }
+        }
+
+        // 45th Minute Halftime Break Check (at midpoint of selected match duration when play stops)
+        const halftimeThreshold = totalMatchSecondsRef.current * 0.5;
+        if (
+          !isExtraTimeRef.current &&
+          !g.halftimeTriggered &&
+          g.matchTimer <= halftimeThreshold &&
+          g.phase !== 'move'
+        ) {
+          g.halftimeTriggered = true;
+          g.matchTimer = halftimeThreshold;
+          setMatchTimeLeft(Math.ceil(halftimeThreshold));
+          g.phase = 'halftime_pause';
+          g.isDragging = false;
+          setDragCancelUi({ active: false, inCancelZone: false });
+
+          // Restore +15% stamina to all players at halftime
+          setMySlots((prev) =>
+            prev.map((s) => ({ ...s, stamina: Math.min(100, s.stamina + 15) }))
+          );
+          setOppSlots((prev) =>
+            prev.map((s) => ({ ...s, stamina: Math.min(100, s.stamina + 15) }))
           );
 
-          g.activeShotContext = {
-            shotTeam: shootingTeam,
-            shooterPlayerId: shooterPlayerIdx,
-            shotType: role.id === 1 ? 'clearance' : 'shot',
-            shooterWasInInteractionRadius: true,
-            shooterTouchedBall: true,
-            lastTouchTeam: shootingTeam,
-            lastTouchPlayerId: shooterPlayerIdx,
-            ballStartX: kickStartX,
-            ballStartY: kickStartY,
-            aimDirX: nx,
-            aimDirY: ny,
-            endlineHit: false,
-            sidelineHit: false,
-            extraShotAlreadyGranted: false,
-            passDisabled: !g.passEnabled,
-          };
+          // Apply any pending tactical formations queued during the 1st half
+          if (pendingFormationRef.current) {
+            currentFormationRef.current = pendingFormationRef.current;
+            setCurrentFormation(pendingFormationRef.current);
+            pendingFormationRef.current = null;
+            setPendingFormation(null);
+          }
+          if (pendingOppFormationRef.current) {
+            oppFormationRef.current = pendingOppFormationRef.current;
+            setCurrentOppFormation(pendingOppFormationRef.current);
+            pendingOppFormationRef.current = null;
+            setPendingOppFormation(null);
+          }
 
-          const kickBallSpeed = Math.min(MAX_BALL_SPEED, power * 0.96);
-          ball.vx = nx * kickBallSpeed;
-          ball.vy = ny * kickBallSpeed;
-          activeDisk.vx = nx * power * 0.38;
-          activeDisk.vy = ny * power * 0.38;
-        } else {
-          g.activeShotContext = {
-            shotTeam: shootingTeam,
-            shooterPlayerId: shooterPlayerIdx,
-            shotType: role.id === 1 ? 'clearance' : 'shot',
-            shooterWasInInteractionRadius: shooterInRadius,
-            shooterTouchedBall: false,
-            lastTouchTeam: null,
-            lastTouchPlayerId: null,
-            ballStartX: ball.x,
-            ballStartY: ball.y,
-            aimDirX: nx,
-            aimDirY: ny,
-            endlineHit: false,
-            sidelineHit: false,
-            extraShotAlreadyGranted: false,
-            passDisabled: !g.passEnabled,
-          };
+          sound.playWhistle(true);
+          haptics.vibrateTap();
+          setShowHalftimeModal(true);
+          setStatusMessage("⏸️ İLK YARI SONA ERDİ (45') — Devre Arası");
+          return;
+        }
 
-          activeDisk.vx = nx * power;
-          activeDisk.vy = ny * power;
+        // Full-time check when clock hits 0 and disks are stopped
+        if (g.matchTimer <= 0 && g.phase !== 'move') {
+          const endCheck = checkMatchEnd(
+            g.matchTimer,
+            g.score[0],
+            g.score[1],
+            !isGroupStageRef.current,
+            isExtraTimeRef.current
+          );
+
+          if (endCheck.finished) {
+            triggerSummary(g.score[0], g.score[1]);
+            return;
+          }
+
+          if (endCheck.startExtraTime) {
+            g.extraTimeTriggered = true;
+            isExtraTimeRef.current = true;
+            setIsExtraTime(true);
+            g.phase = 'extratime_pause';
+            g.waitTimer = 2.5;
+            g.isDragging = false;
+            setExtraTimeBanner(true);
+            setStatusMessage('⚡ NORMAL SÜRE BERABERE! Uzatma devresi başlıyor...');
+            sound.playWhistle(true);
+            return;
+          }
+
+          if (endCheck.startPenalties) {
+            sound.playWhistle(true);
+            startNextPenaltyKick(0, 1, 0, 0, [], [], STRINGS.penalties.shooterPrompt);
+            return;
+          }
         }
       }
 
-      g.phase = 'move';
+      // 3D Physics Penalty Shootout Phases
+      if (g.phase === 'penalty_aim') {
+        const pen = penaltyStateRef.current;
+        if (!pen) return;
 
-      const defendingTeam = shootingTeam === 0 ? 1 : 0;
-      g.closingDefenderIndices = findClosestDefendersToBall(g.disks, defendingTeam, 2);
-      setStatusMessage('Top hareket halinde...');
+        // If AI is kicking (in 1-player mode), allow human player to slide their keeper along the top goal line before shot
+        if (pen.kickingTeam === 1 && !isTwoPlayerRef.current) {
+          if (g.isDragging) {
+            const myKeeper = g.disks[0];
+            if (myKeeper) {
+              myKeeper.x = Math.max(
+                GOAL_LEFT + myKeeper.r + 2,
+                Math.min(GOAL_RIGHT - myKeeper.r - 2, g.dragCurrentX)
+              );
+              myKeeper.y = PITCH_TOP + 24;
+            }
+          }
+          g.penaltyBotShotTimer -= dt;
+          if (g.penaltyBotShotTimer <= 0) {
+            const ball = g.disks[g.disks.length - 1];
+            if (ball) {
+              const targetCorners = [
+                GOAL_LEFT + 22,
+                GOAL_LEFT + 38,
+                CENTER_X,
+                GOAL_RIGHT - 38,
+                GOAL_RIGHT - 22,
+              ];
+              const chosenGoalX =
+                targetCorners[Math.floor(Math.random() * targetCorners.length)] +
+                (Math.random() - 0.5) * 12;
+              const aimDx = chosenGoalX - ball.x;
+              const aimDy = PITCH_TOP - ball.y;
+              const aimLen = Math.hypot(aimDx, aimDy) || 1;
+              const dirX = aimDx / aimLen;
+              const dirY = aimDy / aimLen;
+              const pullDist = MAX_PULL_DISTANCE * (0.72 + Math.random() * 0.26);
+
+              executePenaltyKickLaunch(1, {
+                aimDirX: dirX,
+                aimDirY: dirY,
+                pullDist,
+                spin: dirX * 1.9,
+              });
+            }
+          }
+          return;
+        }
+
+        // Human shooter or 2P keeper choice shot clock
+        g.turnTimer -= dt;
+        const nextPenTurnSec = Math.max(0, Math.ceil(g.turnTimer));
+        if (nextPenTurnSec !== lastDisplayedTurnTimeRef.current) {
+          lastDisplayedTurnTimeRef.current = nextPenTurnSec;
+          setTurnTimeLeft(nextPenTurnSec);
+          if (nextPenTurnSec >= 1 && nextPenTurnSec <= 3) {
+            sound.playTick();
+          }
+        }
+        if (g.turnTimer <= 0) {
+          if (pen.stage === 'keeper_choice' && pen.lockedShot) {
+            executePenaltyKickLaunch(pen.kickingTeam, pen.lockedShot, 'center');
+          } else {
+            resolvePenaltyKickOutcome(false, '⏱️ Süre doldu! Penaltı kaçtı.');
+          }
+        }
+        return;
+      }
+
+      if (g.phase === 'penalty_move') {
+        const pen = penaltyStateRef.current;
+        if (!pen) return;
+        g.penaltyMoveElapsed += dt;
+
+        if (g.hitstopTimer > 0) {
+          g.hitstopTimer = Math.max(0, g.hitstopTimer - dt);
+          return;
+        }
+
+        const ball = g.disks[g.disks.length - 1];
+        const defendingTeam: 0 | 1 = pen.kickingTeam === 0 ? 1 : 0;
+        const defKeeper = g.disks[defendingTeam * tSize];
+
+        // Allow human keeper to dive/slide laterally along top goal line when defending against bot penalty
+        if (!isTwoPlayerRef.current && defendingTeam === 0 && defKeeper && g.isDragging) {
+          const targetX = Math.max(
+            GOAL_LEFT + defKeeper.r + 2,
+            Math.min(GOAL_RIGHT - defKeeper.r - 2, g.dragCurrentX)
+          );
+          const dx = targetX - defKeeper.x;
+          defKeeper.x += Math.sign(dx) * Math.min(Math.abs(dx), 270 * dt);
+          defKeeper.y = PITCH_TOP + 24;
+          defKeeper.animState = dx < -3 ? 'dive_left' : dx > 3 ? 'dive_right' : 'save';
+          defKeeper.animTimer = 0.35;
+        }
+
+        // Fixed Timestep (120Hz) Accumulator Loop for Penalty Physics
+        g.physicsAccumulator = Math.min(
+          g.physicsAccumulator + dt,
+          PHYSICS_DT * MAX_SUBSTEPS
+        );
+        let topGoalScored = false;
+        let steps = 0;
+
+        while (g.physicsAccumulator >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
+          g.physicsAccumulator -= PHYSICS_DT;
+          steps++;
+          const res = physicsStep(g.disks, PHYSICS_DT, g.activeShotContext);
+          if (res.postHit) {
+            sound.playPost();
+            g.hitstopTimer = 0.035;
+            g.cameraShake = Math.max(g.cameraShake, 2.6);
+          } else if (res.highestCollisionImpulse > 320) {
+            g.hitstopTimer = 0.035;
+            g.cameraShake = Math.max(g.cameraShake, 2.4);
+          }
+          if (res.keeperSave) {
+            sound.playSave();
+            haptics.vibrateSave();
+          }
+          if (res.goal === 1) {
+            topGoalScored = true;
+            break;
+          }
+          if (g.hitstopTimer > 0) {
+            break;
+          }
+        }
+
+        if (topGoalScored) {
+          const teamName = pen.kickingTeam === 0 ? myTeam.n : oppTeam.n;
+          resolvePenaltyKickOutcome(true, `⚽ PENALTI GOLÜ! (${teamName})`);
+          return;
+        }
+
+        const ballStoppedOrRebounded =
+          !areDisksMoving(g.disks) ||
+          g.penaltyMoveElapsed > 2.6 ||
+          (ball && g.penaltyMoveElapsed > 0.35 && ball.y > PITCH_TOP + 125 && ball.vy >= 0);
+
+        if (ballStoppedOrRebounded && g.penaltyMoveElapsed > 0.22) {
+          resolvePenaltyKickOutcome(
+            false,
+            '🧤 PENALTI KAÇTI! Kaleci kurtardı veya direk/aut!'
+          );
+        }
+        return;
+      }
+
+      if (g.phase === 'penalty_result') {
+        g.waitTimer -= dt;
+        if (g.waitTimer <= 0) {
+          const pen = penaltyStateRef.current;
+          if (!pen) return;
+
+          if (pen.kickingTeam === 0) {
+            // Now Team 1 takes their penalty in the same round
+            startNextPenaltyKick(
+              1,
+              pen.round,
+              pen.myPenScore,
+              pen.oppPenScore,
+              pen.historyA,
+              pen.historyB
+            );
+          } else {
+            // End of round: check if 5-shot series or sudden death has a winner
+            const roundsPlayed = pen.round;
+            const myScoreNow = pen.myPenScore;
+            const oppScoreNow = pen.oppPenScore;
+            let finished = false;
+            if (roundsPlayed < 5) {
+              const remaining = 5 - roundsPlayed;
+              if (
+                myScoreNow > oppScoreNow + remaining ||
+                oppScoreNow > myScoreNow + remaining
+              ) {
+                finished = true;
+              }
+            } else if (myScoreNow !== oppScoreNow) {
+              finished = true;
+            }
+
+            if (finished) {
+              setPenaltyState(null);
+              penaltyStateRef.current = null;
+              triggerSummary(g.score[0], g.score[1], [myScoreNow, oppScoreNow]);
+            } else {
+              startNextPenaltyKick(
+                0,
+                pen.round + 1,
+                myScoreNow,
+                oppScoreNow,
+                pen.historyA,
+                pen.historyB
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      if (g.phase === 'extratime_pause') {
+        g.waitTimer -= dt;
+        if (g.waitTimer <= 0) {
+          setExtraTimeBanner(false);
+          const etSecs = extraTimeSecondsRef.current;
+          g.matchTimer = etSecs;
+          setMatchTimeLeft(etSecs);
+          setupPositions(0, 'UZATMA_BASLANGICI');
+          sound.playWhistle(false);
+        }
+        return;
+      }
+
+      if (g.phase === 'aim') {
+        g.turnTimer -= dt;
+        const nextTurnSec = Math.max(0, Math.ceil(g.turnTimer));
+        if (nextTurnSec !== lastDisplayedTurnTimeRef.current) {
+          lastDisplayedTurnTimeRef.current = nextTurnSec;
+          setTurnTimeLeft(nextTurnSec);
+          if (nextTurnSec >= 1 && nextTurnSec <= 3) {
+            sound.playTick();
+          }
+        }
+        if (g.turnTimer <= 0) {
+          g.isDragging = false;
+          const nextTurn: 0 | 1 = g.turn === 0 ? 1 : 0;
+          advanceToNextTurn(nextTurn);
+        }
+        return;
+      }
+
+      if (g.phase === 'bot_thinking') {
+        g.waitTimer -= dt;
+        if (g.waitTimer <= 0) {
+          prepareBotAim();
+        }
+        return;
+      }
+
+      if (g.phase === 'bot_aiming') {
+        g.waitTimer -= dt;
+        if (g.waitTimer <= 0) {
+          executeBotShot();
+        }
+        return;
+      }
+
+      if (g.phase === 'goal_pause') {
+        g.waitTimer -= dt;
+        if (g.waitTimer <= 1.5) {
+          setGoalBanner((prev) =>
+            prev && prev.stage !== 'celebration' ? { ...prev, stage: 'celebration' } : prev
+          );
+        }
+        if (g.waitTimer <= 0) {
+          setGoalBanner(null);
+          if (isExtraTimeRef.current && g.score[0] !== g.score[1]) {
+            triggerSummary(g.score[0], g.score[1]);
+            return;
+          }
+          const nextKickoff: 0 | 1 = g.lastScoringTeam === 1 ? 1 : 0;
+          setupPositions(nextKickoff, 'GOL_SONRASI');
+          sound.playWhistle(false);
+        }
+        return;
+      }
+
+      if (g.phase === 'move') {
+        const ball = g.disks[g.disks.length - 1];
+
+        // 35ms Hitstop micro-freeze on heavy collision, super_shot impact, or post hit
+        if (g.hitstopTimer > 0) {
+          g.hitstopTimer = Math.max(0, g.hitstopTimer - dt);
+          return;
+        }
+
+        // Fixed Timestep (120Hz) Accumulator Loop (max 8 substeps per frame to prevent spiral of death)
+        g.physicsAccumulator = Math.min(
+          g.physicsAccumulator + dt,
+          PHYSICS_DT * MAX_SUBSTEPS
+        );
+        let goalDetected = 0;
+        let steps = 0;
+
+        while (g.physicsAccumulator >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
+          g.physicsAccumulator -= PHYSICS_DT;
+          steps++;
+          const res = physicsStep(g.disks, PHYSICS_DT, g.activeShotContext);
+
+          if (res.highestCollisionImpulse > 30) {
+            sound.playCollision(res.highestCollisionImpulse);
+            if (res.highestCollisionImpulse > 210 && scene3DRef.current && ball) {
+              scene3DRef.current.spawnImpactParticles(ball.x, ball.y, 0xfbbf24);
+            }
+          }
+
+          const isSuperShotContact =
+            g.activeShotContext?.activeAbility === 'super_shot' &&
+            res.ballContactTeam !== null &&
+            res.highestCollisionImpulse > 180;
+
+          if (res.postHit) {
+            sound.playPost();
+            g.hitstopTimer = 0.035;
+            g.cameraShake = Math.max(g.cameraShake, 2.6);
+          } else if (res.highestCollisionImpulse > 320 || isSuperShotContact) {
+            g.hitstopTimer = 0.035;
+            g.cameraShake = Math.max(
+              g.cameraShake,
+              isSuperShotContact ? 2.8 : 2.3
+            );
+          }
+
+          if (res.keeperSave) {
+            const keeperTeam = g.activeShotContext?.shotTeam === 0 ? 1 : 0;
+            if (keeperTeam === 0) {
+              g.stats.savesA += 1;
+              setMySlots((prev) =>
+                prev.map((sl, idx) => (idx === 0 ? { ...sl, saves: sl.saves + 1 } : sl))
+              );
+            } else {
+              g.stats.savesB += 1;
+              setOppSlots((prev) =>
+                prev.map((sl, idx) => (idx === 0 ? { ...sl, saves: sl.saves + 1 } : sl))
+              );
+            }
+            sound.playSave();
+            haptics.vibrateSave();
+            setPassBanner(
+              `🧤 KRİTİK KURTARIŞ! (${keeperTeam === 0 ? myTeam.n : oppTeam.n} Kalecisi)`
+            );
+            setTimeout(() => setPassBanner(null), 1600);
+          }
+
+          // Track last scorer disk
+          if (
+            res.ballContactTeam !== null &&
+            res.ballContactPlayerIndex !== null &&
+            g.activeShotContext &&
+            res.ballContactTeam === g.activeShotContext.shotTeam
+          ) {
+            g.lastScorerDiskIdx =
+              res.ballContactTeam * tSize + res.ballContactPlayerIndex;
+          }
+
+          if (res.goal > 0) {
+            goalDetected = res.goal;
+            break;
+          }
+
+          if (g.hitstopTimer > 0) {
+            break;
+          }
+        }
+
+        // Grass roll & player running step sound hooks while moving
+        if (ball) {
+          const bSpeed = Math.hypot(ball.vx, ball.vy);
+          if (bSpeed > 90 && (ball.z ?? 0) <= 1) {
+            sound.playGrassRoll(bSpeed);
+          }
+        }
+        for (let pIdx = 0; pIdx < tSize * 2; pIdx++) {
+          const pd = g.disks[pIdx];
+          if (pd && Math.hypot(pd.vx, pd.vy) > 135) {
+            sound.playPlayerStep();
+            break;
+          }
+        }
+
+        // C.11: Record snapshot into circular replay buffer at fixed 30 FPS (0.033s interval, max 90 frames = 3.0s)
+        g.replaySampleAccumulator += dt;
+        if (g.replaySampleAccumulator >= 0.033 || goalDetected > 0) {
+          g.replaySampleAccumulator =
+            goalDetected > 0 ? 0 : g.replaySampleAccumulator - 0.033;
+          replayBufferRef.current.push({
+            disks: g.disks.map((d) => ({ ...d })),
+          });
+          if (replayBufferRef.current.length > 90) {
+            replayBufferRef.current.shift();
+          }
+        }
+
+        if (goalDetected === 1 || goalDetected === 2) {
+          handleGoal(goalDetected);
+          return;
+        }
+
+        // Check if all disks have stopped
+        if (!areDisksMoving(g.disks) && !g.shotResolved) {
+          // Penalty Box Rule: Outfield players cannot remain inside either penalty box after a move stops.
+          // Smoothly slide any outfield violators back to their previous safe positions over 0.25s before resolving the turn.
+          if (g.penaltyBoxReturnAnim && g.penaltyBoxReturnAnim.active) {
+            const anim = g.penaltyBoxReturnAnim;
+            anim.elapsed = Math.min(anim.duration, anim.elapsed + dt);
+            const rawT = anim.duration > 0 ? anim.elapsed / anim.duration : 1;
+            const easeT = 1 - Math.pow(1 - rawT, 3);
+            for (const mv of anim.moves) {
+              const d = g.disks[mv.diskIndex];
+              if (d && !d.ball && d.roleId !== 1) {
+                d.x = mv.fromX + (mv.toX - mv.fromX) * easeT;
+                d.y = mv.fromY + (mv.toY - mv.fromY) * easeT;
+                d.vx = 0;
+                d.vy = 0;
+                if (rawT >= 1) {
+                  d.x = mv.toX;
+                  d.y = mv.toY;
+                  d.safeX = mv.toX;
+                  d.safeY = mv.toY;
+                  d.animState = 'idle';
+                } else {
+                  d.facingAngle = Math.atan2(mv.toY - mv.fromY, mv.toX - mv.fromX);
+                  d.animState = 'run';
+                }
+              }
+            }
+            if (rawT < 1) {
+              return;
+            }
+            g.penaltyBoxReturnAnim = null;
+          } else {
+            const violators = collectPenaltyBoxViolators(g.disks);
+            if (violators.length > 0) {
+              g.penaltyBoxReturnAnim = {
+                active: true,
+                elapsed: 0,
+                duration: 0.25,
+                moves: violators,
+              };
+              setPassBanner(STRINGS.matchHud.penaltyBoxReturnNotice);
+              setStatusMessage(STRINGS.matchHud.penaltyBoxReturnNotice);
+              setTimeout(() => setPassBanner(null), 2000);
+              return;
+            }
+          }
+
+          saveOutfieldSafePositions(g.disks);
+
+          g.shotResolved = true;
+          const ctx = g.activeShotContext;
+          g.activeShotContext = null;
+          const shotTeam = (ctx?.shotTeam ?? g.turn) as 0 | 1;
+          const shooterId = ctx?.shooterPlayerId ?? 0;
+
+          // Check Pass Completion (A.3)
+          const passRes = checkPassSuccess(
+            g.disks,
+            shotTeam,
+            shooterId,
+            null,
+            false,
+            PASS_MAX_DISTANCE,
+            PASS_CONTACT_RADIUS,
+            ctx ?? undefined
+          );
+
+          if (
+            passModeRef.current &&
+            passRes.isPass &&
+            passRes.receiverPlayerIndex !== undefined &&
+            passRes.receiverDiskIndex !== undefined
+          ) {
+            sound.playPass();
+            g.turn = shotTeam;
+            g.turnMode = 'PASS_RECEIVER_ONLY';
+            g.passReceiverPlayerIndex = passRes.receiverPlayerIndex;
+            g.extraShotGrantedThisTurn = true;
+            g.turnTimer = SHOT_CLOCK_SECONDS;
+            setTurn(shotTeam);
+            setTurnTimeLeft(SHOT_CLOCK_SECONDS);
+
+            if (shotTeam === 0) {
+              g.stats.passesA += 1;
+              setMySlots((prev) =>
+                prev.map((sl, idx) => (idx === shooterId ? { ...sl, passes: sl.passes + 1 } : sl))
+              );
+              g.phase = 'aim';
+              updateSelectedPlayer(passRes.receiverPlayerIndex, true);
+              const rSlot =
+                mySlotsRef.current[passRes.receiverPlayerIndex] ||
+                mySlotsRef.current[tSize - 1];
+              setPassBanner(`✨ İSABETLİ PAS! ${rSlot.number} ${rSlot.name} — Ekstra Hamle!`);
+              setStatusMessage(
+                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile tekrar oynayın!`
+              );
+              setTimeout(() => setPassBanner(null), 1700);
+              return;
+            } else if (isTwoPlayerRef.current) {
+              g.stats.passesB += 1;
+              setOppSlots((prev) =>
+                prev.map((sl, idx) => (idx === shooterId ? { ...sl, passes: sl.passes + 1 } : sl))
+              );
+              g.phase = 'aim';
+              updateSelectedPlayer(passRes.receiverPlayerIndex, true);
+              const rSlot =
+                oppSlotsRef.current[passRes.receiverPlayerIndex] ||
+                oppSlotsRef.current[tSize - 1];
+              setPassBanner(`✨ İSABETLİ PAS! ${rSlot.number} ${rSlot.name} — Ekstra Hamle!`);
+              setStatusMessage(
+                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile tekrar oynayın!`
+              );
+              setTimeout(() => setPassBanner(null), 1700);
+              return;
+            } else {
+              g.stats.passesB += 1;
+              setOppSlots((prev) =>
+                prev.map((sl, idx) => (idx === shooterId ? { ...sl, passes: sl.passes + 1 } : sl))
+              );
+              g.phase = 'bot_thinking';
+              g.waitTimer = 0.48;
+              setPassBanner(`⚡ ${oppTeam.n} Pas Bağlantısı!`);
+              setStatusMessage(`${oppTeam.n} pas yaptı, atağa devam ediyor...`);
+              setTimeout(() => setPassBanner(null), 1400);
+              return;
+            }
+          }
+
+          const nextTeam: 0 | 1 = shotTeam === 0 ? 1 : 0;
+          advanceToNextTurn(nextTeam);
+        } else if (g.turn === 0 || isTwoPlayerRef.current) {
+          setStatusMessage('⚽ Top hareket halinde, pozisyon tamamlanıyor...');
+        }
+      }
+    };
+
+    const render3D = (dt: number) => {
+      const g = gameRef.current;
+      if (!scene3DRef.current) return;
+
+      const tSize = teamSizeRef.current;
+      const curSelectedLocalIdx = selectedPlayerIdxRef.current;
+      const activeTeam = g.turn;
+      const curSelectedDiskIdx = activeTeam * tSize + curSelectedLocalIdx;
+      const curShowTraj = showTrajectoryRef.current;
+      const curPassMode = passModeRef.current;
+      const curSettings = settingsRef.current;
+
+      // Build stamina tuple [[team0], [team1]] for 3D overhead stamina bars (C.8)
+      const staminaTuple: [number[], number[]] = [
+        mySlotsRef.current.map((s) => s.stamina),
+        oppSlotsRef.current.map((s) => s.stamina),
+      ];
+
+      const emptyAim: AimVisualState = {
+        isDragging: false,
+        selectedPlayerIdx: curSelectedLocalIdx,
+        pullDistance: 0,
+        maxPullDistance: MAX_PULL_DISTANCE,
+        aimDirX: 0,
+        aimDirY: -1,
+        powerRatio: 0,
+        passTargetDiskIdx: null,
+        playerTrajectory: [],
+        ballTrajectory: [],
+        willHitBall: false,
+        showShotDirection: curShowTraj,
+      };
+
+      // C.11: During first 3.0s of goal_pause (4.5 -> 1.5), play back the recorded 3D slow-motion replay
+      if (
+        g.phase === 'goal_pause' &&
+        g.waitTimer > 1.5 &&
+        goalReplayFramesRef.current.length > 0
+      ) {
+        const frames = goalReplayFramesRef.current;
+        const progress = Math.max(0, Math.min(1, (4.5 - g.waitTimer) / 3.0));
+        const frameIdx = Math.min(
+          frames.length - 1,
+          Math.floor(progress * (frames.length - 1))
+        );
+        const snap = frames[frameIdx];
+
+        scene3DRef.current.updateAndRender({
+          disks: snap.disks,
+          teamA: myTeam,
+          teamB: oppTeam,
+          turn: g.turn,
+          turnMode: g.turnMode,
+          passReceiverPlayerIndex: g.passReceiverPlayerIndex,
+          phase: 'goal_pause',
+          lastScoringTeam: g.lastScoringTeam,
+          replayMode: 'replay',
+          scorerDiskIdx: goalScorerDiskIdxRef.current,
+          aimState: emptyAim,
+          botAimInfo: null,
+          closingDefenderIndices: [],
+          cameraShake: g.cameraShake,
+          stadiumTime: curSettings.stadiumTime,
+          cameraMode: curSettings.cameraMode,
+          graphicsQuality: curSettings.graphicsQuality,
+          freeKickTarget: null,
+          score: g.score,
+          playerStamina: staminaTuple,
+          ballStyle: curSettings.selectedBallStyle,
+          ringStyle: curSettings.selectedRingStyle,
+          dt,
+        });
+        return;
+      }
+
+      // Compute human aim visual state if in 'aim' or 'penalty_aim' phase
+      let aimState = emptyAim;
+      const selDisk = g.disks[curSelectedDiskIdx];
+      const ball = g.disks[g.disks.length - 1];
+      if (
+        (g.phase === 'aim' || g.phase === 'penalty_aim') &&
+        (g.turn === 0 || isTwoPlayerRef.current) &&
+        selDisk &&
+        ball
+      ) {
+        const pen = penaltyStateRef.current;
+        if (g.phase === 'penalty_aim' && pen && pen.stage === 'shooter_aim' && g.isDragging) {
+          const rawDx = g.dragStartX - g.dragCurrentX;
+          const rawDy = g.dragStartY - g.dragCurrentY;
+          const rawDist = Math.hypot(rawDx, rawDy);
+          const pullDist = Math.min(MAX_PULL_DISTANCE, rawDist);
+          const rawDirX = rawDist > 0.01 ? rawDx / rawDist : 0;
+          const rawDirY = rawDist > 0.01 ? rawDy / rawDist : -1;
+          const clamped = clampPenaltyAimDirection(rawDirX, rawDirY, ball.x, ball.y);
+          const powerRatio = pullDist / MAX_PULL_DISTANCE;
+          const penBallSpeed = 720 + Math.max(0.25, powerRatio) * 340;
+          const penSpin = clamped.aimDirX * 2.1;
+
+          // In 2P penalty mode, hide the exact corner trajectory dots so the defending player watching can't see the corner
+          const bTraj = isTwoPlayerRef.current
+            ? []
+            : calculateTrajectoryForecast(
+                ball.x,
+                ball.y,
+                clamped.aimDirX * penBallSpeed,
+                clamped.aimDirY * penBallSpeed,
+                ball.r,
+                16,
+                0.025,
+                penSpin
+              );
+
+          aimState = {
+            isDragging: true,
+            selectedPlayerIdx: curSelectedLocalIdx,
+            pullDistance: pullDist,
+            maxPullDistance: MAX_PULL_DISTANCE,
+            aimDirX: isTwoPlayerRef.current ? 0 : clamped.aimDirX,
+            aimDirY: -1,
+            powerRatio,
+            passTargetDiskIdx: null,
+            playerTrajectory: [],
+            ballTrajectory: bTraj,
+            willHitBall: true,
+            showShotDirection: !isTwoPlayerRef.current && curShowTraj,
+            anchorAtBall: true,
+          };
+        } else if (g.phase === 'aim' && g.isDragging && isFreeKickModeRef.current) {
+          const rawDx = g.dragStartX - g.dragCurrentX;
+          const rawDy = g.dragStartY - g.dragCurrentY;
+          const rawDist = Math.hypot(rawDx, rawDy);
+          const pullDist = Math.min(MAX_PULL_DISTANCE, rawDist);
+          const aimDirX = rawDist > 0.01 ? rawDx / rawDist : 0;
+          const aimDirY = rawDist > 0.01 ? rawDy / rawDist : -1;
+          const powerRatio = pullDist / MAX_PULL_DISTANCE;
+          const fkSpeed = 540 + Math.max(0.2, powerRatio) * 430;
+          const fkSpin =
+            freeKickCurveRef.current === 'left'
+              ? -2.85
+              : freeKickCurveRef.current === 'right'
+              ? 2.85
+              : 0;
+          const bTraj = calculateTrajectoryForecast(
+            ball.x,
+            ball.y,
+            aimDirX * fkSpeed,
+            aimDirY * fkSpeed,
+            ball.r,
+            18,
+            0.025,
+            fkSpin
+          );
+          aimState = {
+            isDragging: true,
+            selectedPlayerIdx: curSelectedLocalIdx,
+            pullDistance: pullDist,
+            maxPullDistance: MAX_PULL_DISTANCE,
+            aimDirX,
+            aimDirY,
+            powerRatio,
+            passTargetDiskIdx: null,
+            playerTrajectory: [],
+            ballTrajectory: bTraj,
+            willHitBall: true,
+            showShotDirection: curShowTraj,
+            anchorAtBall: true,
+          };
+        } else if (g.phase === 'aim' && g.isDragging) {
+          const rawDx = g.dragStartX - g.dragCurrentX;
+          const rawDy = g.dragStartY - g.dragCurrentY;
+          const rawDist = Math.hypot(rawDx, rawDy);
+          const pullDist = Math.min(MAX_PULL_DISTANCE, rawDist);
+          const aimDirX = rawDist > 0.01 ? rawDx / rawDist : 0;
+          const aimDirY = rawDist > 0.01 ? rawDy / rawDist : -1;
+          const powerRatio = pullDist / MAX_PULL_DISTANCE;
+          const curArmed = armedAbilityRef.current;
+
+          const passTarget =
+            curPassMode && curArmed !== 'super_shot'
+              ? findValidPassTarget(
+                  g.disks,
+                  activeTeam,
+                  curSelectedLocalIdx,
+                  aimDirX,
+                  aimDirY,
+                  PASS_MAX_DISTANCE,
+                  PASS_CONTACT_RADIUS
+                )
+              : null;
+
+          const shooterInRadius = canPlayerControlBall(selDisk, ball, PASS_CONTACT_RADIUS);
+          const isDirectPass = Boolean(passTarget && shooterInRadius);
+          const previewSpin =
+            curArmed === 'curved_pass'
+              ? isDirectPass && passTarget
+                ? g.disks[passTarget.diskIndex].x >= ball.x
+                  ? 1.45
+                  : -1.45
+                : 3.6 * (selDisk.x < CENTER_X ? 1 : -1)
+              : 0;
+
+          const impulse = calculateShotPower(
+            pullDist,
+            selDisk.roleId || 8,
+            selDisk.y,
+            activeTeam,
+            curArmed
+          );
+          const pTraj = calculateTrajectoryForecast(
+            selDisk.x,
+            selDisk.y,
+            aimDirX * impulse,
+            aimDirY * impulse,
+            selDisk.r,
+            12,
+            0.024,
+            0,
+            false
+          );
+          const ballPred = predictBallImpactDirection(
+            selDisk,
+            ball,
+            aimDirX,
+            aimDirY,
+            powerRatio,
+            isDirectPass,
+            passTarget ? g.disks[passTarget.diskIndex].x - ball.x : undefined,
+            passTarget ? g.disks[passTarget.diskIndex].y - ball.y : undefined,
+            previewSpin
+          );
+
+          aimState = {
+            isDragging: true,
+            selectedPlayerIdx: curSelectedLocalIdx,
+            pullDistance: pullDist,
+            maxPullDistance: MAX_PULL_DISTANCE,
+            aimDirX,
+            aimDirY,
+            powerRatio,
+            passTargetDiskIdx: passTarget ? passTarget.diskIndex : null,
+            playerTrajectory: pTraj,
+            ballTrajectory: ballPred.ballTrajectory,
+            willHitBall: ballPred.willHitBall,
+            showShotDirection: curShowTraj,
+            anchorAtBall: false,
+          };
+        }
+      }
+
+      const scenePhase =
+        g.phase === 'aim' ||
+        g.phase === 'move' ||
+        g.phase === 'bot_thinking' ||
+        g.phase === 'bot_aiming' ||
+        g.phase === 'goal_pause' ||
+        g.phase === 'penalty_aim' ||
+        g.phase === 'penalty_move' ||
+        g.phase === 'penalty_result'
+          ? g.phase
+          : 'aim';
+
+      const activeFkScenario = isFreeKickModeRef.current
+        ? FREE_KICK_SCENARIOS[freeKickShotIdxRef.current % FREE_KICK_SCENARIOS.length]
+        : null;
+
+      scene3DRef.current.updateAndRender({
+        disks: g.disks,
+        teamA: myTeam,
+        teamB: oppTeam,
+        turn: g.turn,
+        turnMode: g.turnMode,
+        passReceiverPlayerIndex: g.passReceiverPlayerIndex,
+        phase: scenePhase,
+        lastScoringTeam: g.lastScoringTeam,
+        replayMode: g.phase === 'goal_pause' ? 'celebration' : null,
+        scorerDiskIdx: goalScorerDiskIdxRef.current,
+        aimState,
+        botAimInfo: g.botDecision
+          ? {
+              diskIdx: g.botDecision.diskIdx,
+              vx: g.botDecision.vx,
+              vy: g.botDecision.vy,
+              trajPoints: g.botDecision.trajPoints,
+            }
+          : null,
+        closingDefenderIndices: g.closingDefenderIndices,
+        cameraShake: g.cameraShake,
+        stadiumTime: curSettings.stadiumTime,
+        cameraMode: curSettings.cameraMode,
+        graphicsQuality: curSettings.graphicsQuality,
+        freeKickTarget: activeFkScenario
+          ? {
+              active: true,
+              x: activeFkScenario.targetX,
+              zHeight: activeFkScenario.targetZHeight,
+              hitFlash: freeKickAttemptMetaRef.current.targetHit,
+            }
+          : null,
+        score: g.score,
+        playerStamina: staminaTuple,
+        ballStyle: curSettings.selectedBallStyle,
+        ringStyle: curSettings.selectedRingStyle,
+        dt,
+      });
+    };
+
+    const resetTimingAccumulators = () => {
+      lastTime = performance.now();
+      const g = gameRef.current;
+      g.physicsAccumulator = 0;
+      g.replaySampleAccumulator = 0;
+      g.hitstopTimer = 0;
+    };
+
+    const handleVisibilityChange = () => {
+      resetTimingAccumulators();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', resetTimingAccumulators);
+    window.addEventListener('blur', resetTimingAccumulators);
+
+    const loop = (now: number) => {
+      const rawElapsed = (now - lastTime) / 1000;
+      lastTime = now;
+
+      if (
+        isPausedRef.current ||
+        gameRef.current.phase === 'halftime_pause' ||
+        rawElapsed > 0.25
+      ) {
+        gameRef.current.physicsAccumulator = 0;
+        gameRef.current.replaySampleAccumulator = 0;
+        gameRef.current.hitstopTimer = 0;
+      }
+
+      const dt = Math.max(0.001, Math.min(0.05, rawElapsed));
+
+      updateLoop(dt);
+      render3D(dt);
+
+      animationFrameId = requestAnimationFrame(loop);
+    };
+
+    animationFrameId = requestAnimationFrame(loop);
+    return () => {
+      cancelAnimationFrame(animationFrameId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', resetTimingAccumulators);
+      window.removeEventListener('blur', resetTimingAccumulators);
+    };
+  }, [
+    myTeam,
+    oppTeam,
+    resolvedKits,
+    setupPositions,
+    setupFreeKickAttempt,
+    computeMatchMVP,
+    updateSelectedPlayer,
+    executePenaltyKickLaunch,
+  ]);
+
+  const handleSkipReplay = useCallback(() => {
+    const g = gameRef.current;
+    if (g.phase === 'goal_pause') {
+      g.waitTimer = 0.01;
+      setGoalBanner(null);
+      haptics.vibrateTap();
+    }
+  }, []);
+
+  // Pointer & Pinch-Zoom Events on 3D Viewport
+  const getPitchCoords = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scene3DRef.current) {
+      return scene3DRef.current.screenToPitchCoords(e.clientX, e.clientY);
+    }
+    return { x: CENTER_X, y: CENTER_Y };
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && scene3DRef.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartDistRef.current = Math.hypot(dx, dy);
+      pinchStartZoomRef.current = scene3DRef.current.getPinchZoom();
+      gameRef.current.isDragging = false;
     }
   };
 
-  const toggleMute = () => {
-    sound.isMuted = !sound.isMuted;
-    setIsMuted(sound.isMuted);
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (
+      e.touches.length === 2 &&
+      pinchStartDistRef.current !== null &&
+      scene3DRef.current
+    ) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (pinchStartDistRef.current > 10) {
+        const ratio = dist / pinchStartDistRef.current;
+        const newZoom = scene3DRef.current.setPinchZoom(pinchStartZoomRef.current * ratio);
+        setZoomIndicator(Math.round(newZoom * 100));
+      }
+    }
   };
 
-  const isDebugUrl =
-    typeof window !== 'undefined' && window.location.search.includes('debug=1');
+  const handleTouchEnd = () => {
+    if (pinchStartDistRef.current !== null) {
+      pinchStartDistRef.current = null;
+      setTimeout(() => setZoomIndicator(null), 900);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!scene3DRef.current) return;
+    const cur = scene3DRef.current.getPinchZoom();
+    const next = scene3DRef.current.setPinchZoom(cur - e.deltaY * 0.0008);
+    setZoomIndicator(Math.round(next * 100));
+    setTimeout(() => setZoomIndicator(null), 900);
+  };
+
+  const handleCancelShot = useCallback(() => {
+    const g = gameRef.current;
+    if (!g.isDragging) return;
+    g.isDragging = false;
+    setDragCancelUi({ active: false, inCancelZone: false });
+    setStatusMessage('✋ Atış iptal edildi — Yeniden nişan alabilirsiniz.');
+    haptics.vibrateTap();
+  }, []);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    sound.unlockAudio();
+    if (pinchStartDistRef.current !== null) return;
+    const g = gameRef.current;
+    if (isPausedRef.current || g.phase === 'halftime_pause') return;
+
+    // 3D Penalty Shootout Pointer Handling
+    if (g.phase === 'penalty_aim' || g.phase === 'penalty_move') {
+      const { x, y } = getPitchCoords(e);
+      const pen = penaltyStateRef.current;
+      if (!pen) return;
+
+      // If in 2-Player keeper choice stage, ignore canvas drag (keeper chooses via the 3 dive buttons)
+      if (pen.stage === 'keeper_choice') return;
+
+      // If AI is shooting against human keeper, let human drag keeper along top goal line
+      if (pen.kickingTeam === 1 && !isTwoPlayerRef.current) {
+        g.isDragging = true;
+        g.dragStartX = x;
+        g.dragStartY = y;
+        g.dragStartClientX = e.clientX;
+        g.dragStartClientY = e.clientY;
+        g.dragCurrentX = x;
+        g.dragCurrentY = y;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      if (
+        g.phase === 'penalty_aim' &&
+        pen.stage === 'shooter_aim' &&
+        (pen.kickingTeam === 0 || isTwoPlayerRef.current)
+      ) {
+        const tSize = teamSizeRef.current;
+        const shooterIdx = pen.kickingTeam * tSize + (tSize - 1);
+        const shooterDisk = g.disks[shooterIdx];
+        if (shooterDisk) {
+          updateSelectedPlayer(tSize - 1, true);
+          g.isDragging = true;
+          g.dragStartX = x;
+          g.dragStartY = y;
+          g.dragStartClientX = e.clientX;
+          g.dragStartClientY = e.clientY;
+          g.dragCurrentX = x;
+          g.dragCurrentY = y;
+          setDragCancelUi({ active: true, inCancelZone: true });
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
+      }
+      return;
+    }
+
+    if (g.phase !== 'aim') return;
+    if (g.turn === 1 && !isTwoPlayerRef.current) return;
+
+    const tSize = teamSizeRef.current;
+    const activeTeam = g.turn;
+    const teamOffset = activeTeam * tSize;
+    const slots = activeTeam === 0 ? mySlotsRef.current : oppSlotsRef.current;
+    const { x, y } = getPitchCoords(e);
+
+    // Check if the user tapped one of their own players on the pitch (including goalkeeper, within d.r + 24)
+    for (let i = 0; i < tSize; i++) {
+      const d = g.disks[teamOffset + i];
+      if (!d) continue;
+      if (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== i) continue;
+      const dist = Math.hypot(x - d.x, y - d.y);
+      if (dist <= d.r + 24) {
+        updateSelectedPlayer(i, true);
+        g.isDragging = true;
+        g.dragStartX = x;
+        g.dragStartY = y;
+        g.dragStartClientX = e.clientX;
+        g.dragStartClientY = e.clientY;
+        g.dragCurrentX = x;
+        g.dragCurrentY = y;
+        setDragCancelUi({ active: true, inCancelZone: true });
+        const slot = slots[i];
+        setStatusMessage(
+          `${slot.number} ${slot.name} (${slot.roleTitle}) seçildi — Geriye çekip bırakarak vurun!`
+        );
+        sound.playSelection();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
+    // Relative drag-to-aim from anywhere on the screen using the currently selected player
+    const rawActiveLocalIdx =
+      g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== null
+        ? g.passReceiverPlayerIndex
+        : selectedPlayerIdxRef.current;
+    const activeLocalIdx = Math.max(0, Math.min(tSize - 1, rawActiveLocalIdx));
+    const selectedDisk = g.disks[teamOffset + activeLocalIdx];
+    if (selectedDisk) {
+      g.isDragging = true;
+      g.dragStartX = x;
+      g.dragStartY = y;
+      g.dragStartClientX = e.clientX;
+      g.dragStartClientY = e.clientY;
+      g.dragCurrentX = x;
+      g.dragCurrentY = y;
+      setDragCancelUi({ active: true, inCancelZone: true });
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (pinchStartDistRef.current !== null) return;
+    const g = gameRef.current;
+    if (!g.isDragging) return;
+    if (scene3DRef.current) {
+      const startPt = scene3DRef.current.screenToPitchCoords(
+        g.dragStartClientX,
+        g.dragStartClientY
+      );
+      g.dragStartX = startPt.x;
+      g.dragStartY = startPt.y;
+    }
+    const { x, y } = getPitchCoords(e);
+    g.dragCurrentX = x;
+    g.dragCurrentY = y;
+    const pullDist = Math.hypot(g.dragStartX - x, g.dragStartY - y);
+    const inCancel = pullDist < 12;
+    setDragCancelUi((prev) =>
+      prev.active && prev.inCancelZone === inCancel
+        ? prev
+        : { active: true, inCancelZone: inCancel }
+    );
+  };
+
+  const handlePointerUp = () => {
+    const g = gameRef.current;
+    if (!g.isDragging) return;
+    g.isDragging = false;
+    setDragCancelUi({ active: false, inCancelZone: false });
+
+    // 3D Penalty Shootout Shot Release (Unmissable direct ball kick + 2P Keeper Dive Stage)
+    if (g.phase === 'penalty_aim') {
+      const pen = penaltyStateRef.current;
+      if (!pen || pen.stage !== 'shooter_aim') return;
+      if (pen.kickingTeam === 1 && !isTwoPlayerRef.current) return;
+
+      const ball = g.disks[g.disks.length - 1];
+      if (!ball) return;
+
+      const rawDx = g.dragStartX - g.dragCurrentX;
+      const rawDy = g.dragStartY - g.dragCurrentY;
+      const rawDist = Math.hypot(rawDx, rawDy);
+      const pullDist = Math.min(MAX_PULL_DISTANCE, rawDist);
+      if (pullDist < 12) return;
+
+      const rawDirX = rawDx / rawDist;
+      const rawDirY = rawDy / rawDist;
+      const clamped = clampPenaltyAimDirection(rawDirX, rawDirY, ball.x, ball.y);
+      const lockedShot: PenaltyLockedShot = {
+        aimDirX: clamped.aimDirX,
+        aimDirY: clamped.aimDirY,
+        pullDist,
+        spin: clamped.aimDirX * 2.1,
+      };
+
+      if (isTwoPlayerRef.current) {
+        // 2-Player Mode Stage 2: Lock shot secretly and ask defending player to pick keeper dive corner!
+        const defendingTeamName = pen.kickingTeam === 0 ? oppTeam.n : myTeam.n;
+        const nextPen: PenaltyShootoutState = {
+          ...pen,
+          stage: 'keeper_choice',
+          lockedShot,
+          lastResultText: `🧤 2. Aşama: ${defendingTeamName} Kalecisi Atlayacağı Köşeyi Seçiyor!`,
+        };
+        penaltyStateRef.current = nextPen;
+        setPenaltyState(nextPen);
+        g.turnTimer = 8;
+        setTurnTimeLeft(8);
+        sound.playSelection();
+        haptics.vibrateTap();
+        setStatusMessage(`🧤 ${defendingTeamName}: Kalecinin atlayacağı yönü seçin!`);
+        return;
+      }
+
+      // 1-Player Mode: Launch penalty kick immediately
+      executePenaltyKickLaunch(pen.kickingTeam, lockedShot);
+      return;
+    }
+
+    if (g.phase !== 'aim') return;
+    if (g.turn === 1 && !isTwoPlayerRef.current) return;
+
+    const tSize = teamSizeRef.current;
+    const activeTeam = g.turn;
+    const teamOffset = activeTeam * tSize;
+    const rawActiveLocalIdx =
+      g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== null
+        ? g.passReceiverPlayerIndex
+        : selectedPlayerIdxRef.current;
+    const activeLocalIdx = Math.max(0, Math.min(tSize - 1, rawActiveLocalIdx));
+    const diskIdx = teamOffset + activeLocalIdx;
+    const disk = g.disks[diskIdx];
+    const ball = g.disks[g.disks.length - 1];
+    if (!disk || !ball) return;
+
+    const rawDx = g.dragStartX - g.dragCurrentX;
+    const rawDy = g.dragStartY - g.dragCurrentY;
+    const rawDist = Math.hypot(rawDx, rawDy);
+    const pullDist = Math.min(MAX_PULL_DISTANCE, rawDist);
+
+    // Cancel shot if drag distance is < 12px (Cancel Zone)
+    if (pullDist < 12) return;
+
+    let aimDirX = rawDx / rawDist;
+    let aimDirY = rawDy / rawDist;
+
+    // "🎯 Frikik & Hedef" Mode Shot Release: Direct ball launch with selected curve (Sol / Düz / Sağ) & loft
+    if (isFreeKickModeRef.current) {
+      const powerRatio = Math.max(0.2, Math.min(1, pullDist / MAX_PULL_DISTANCE));
+      const ballSpeed = 540 + powerRatio * 430;
+      const fkSpin =
+        freeKickCurveRef.current === 'left'
+          ? -2.85
+          : freeKickCurveRef.current === 'right'
+          ? 2.85
+          : 0;
+
+      // Place shooter right behind the ball with follow-through kick animation
+      disk.x = ball.x - aimDirX * (disk.r + ball.r + 3);
+      disk.y = ball.y - aimDirY * (disk.r + ball.r + 3);
+      disk.vx = aimDirX * 135;
+      disk.vy = aimDirY * 135;
+      disk.animState = 'kick';
+      disk.animTimer = 0.45;
+
+      ball.vx = aimDirX * ballSpeed;
+      ball.vy = aimDirY * ballSpeed;
+      ball.vz = 75 + powerRatio * 125;
+      ball.spin = fkSpin;
+
+      g.activeShotContext = {
+        shotTeam: 0,
+        shooterPlayerId: activeLocalIdx,
+        shotType: 'shot',
+        shooterWasInInteractionRadius: true,
+        shooterTouchedBall: true,
+        lastTouchTeam: 0,
+        lastTouchPlayerId: activeLocalIdx,
+        ballStartX: ball.x,
+        ballStartY: ball.y,
+        aimDirX,
+        aimDirY,
+        extraShotAlreadyGranted: true,
+        passDisabled: true,
+      };
+      g.lastScorerDiskIdx = diskIdx;
+      g.shotResolved = false;
+      g.physicsAccumulator = 0;
+      freeKickAttemptMetaRef.current.moveElapsed = 0;
+      sound.playKick(powerRatio);
+      haptics.vibrateTap();
+      g.phase = 'move';
+      setStatusMessage('⚽ Frikik vuruşu yapıldı!');
+      return;
+    }
+
+    const slots = activeTeam === 0 ? mySlotsRef.current : oppSlotsRef.current;
+    const teamRating = activeTeam === 0 ? myTeam.r : oppTeam.r;
+    const slot = slots[activeLocalIdx];
+    const shooterStamina = slot?.stamina ?? 100;
+    const effStats = getPlayerEffectiveStats(
+      activeLocalIdx,
+      teamRating,
+      shooterStamina,
+      tSize,
+      slot?.statsBonus
+    );
+    const staminaTierMult = getStaminaPowerMultiplier(shooterStamina);
+    const statPowerMult = (0.88 + effStats.shoot * 0.002) * staminaTierMult;
+
+    // Low stamina (< 40%) introduces slight aim deviation on shots
+    if (shooterStamina < 40) {
+      const jitterAngle = (Math.random() - 0.5) * 0.11;
+      const cosJ = Math.cos(jitterAngle);
+      const sinJ = Math.sin(jitterAngle);
+      const jx = aimDirX * cosJ - aimDirY * sinJ;
+      const jy = aimDirX * sinJ + aimDirY * cosJ;
+      aimDirX = jx;
+      aimDirY = jy;
+    }
+
+    // Save safe pre-shot positions of all outfield players currently outside both penalty boxes
+    saveOutfieldSafePositions(g.disks);
+
+    const curArmed = armedAbilityRef.current;
+
+    const passTarget =
+      passModeRef.current && curArmed !== 'super_shot'
+        ? findValidPassTarget(
+            g.disks,
+            activeTeam,
+            activeLocalIdx,
+            aimDirX,
+            aimDirY,
+            PASS_MAX_DISTANCE,
+            PASS_CONTACT_RADIUS
+          )
+        : null;
+
+    const shooterInRadius = canPlayerControlBall(disk, ball, PASS_CONTACT_RADIUS);
+
+    if (passTarget && shooterInRadius) {
+      const targetTm = g.disks[passTarget.diskIndex];
+      const kickOriginX = ball.x;
+      const kickOriginY = ball.y;
+      const toTmX = targetTm.x - ball.x;
+      const toTmY = targetTm.y - ball.y;
+      const distBallToTm = Math.hypot(toTmX, toTmY) || 1;
+      const passDirX = toTmX / distBallToTm;
+      const passDirY = toTmY / distBallToTm;
+
+      g.activeShotContext = {
+        shotTeam: activeTeam,
+        shooterPlayerId: activeLocalIdx,
+        shotType: 'pass',
+        shooterWasInInteractionRadius: true,
+        shooterTouchedBall: true,
+        lastTouchTeam: activeTeam,
+        lastTouchPlayerId: activeLocalIdx,
+        ballStartX: kickOriginX,
+        ballStartY: kickOriginY,
+        aimDirX: passDirX,
+        aimDirY: passDirY,
+        extraShotAlreadyGranted: g.extraShotGrantedThisTurn,
+        passDisabled: !passModeRef.current,
+        activeAbility: curArmed ?? undefined,
+      };
+
+      disk.vx = passDirX * 30;
+      disk.vy = passDirY * 30;
+      const passSpeed = Math.min(620, distBallToTm * 1.85 + 140) * staminaTierMult;
+      ball.vx = passDirX * passSpeed;
+      ball.vy = passDirY * passSpeed;
+      if (curArmed === 'curved_pass') {
+        ball.spin = targetTm.x >= ball.x ? 1.45 : -1.45;
+      }
+    } else {
+      const impulse =
+        calculateShotPower(
+          pullDist,
+          disk.roleId || 8,
+          disk.y,
+          activeTeam,
+          curArmed
+        ) * statPowerMult;
+      disk.vx = aimDirX * impulse;
+      disk.vy = aimDirY * impulse;
+
+      g.activeShotContext = {
+        shotTeam: activeTeam,
+        shooterPlayerId: activeLocalIdx,
+        shotType: 'shot',
+        shooterWasInInteractionRadius: shooterInRadius,
+        shooterTouchedBall: false,
+        lastTouchTeam: null,
+        lastTouchPlayerId: null,
+        ballStartX: ball.x,
+        ballStartY: ball.y,
+        aimDirX,
+        aimDirY,
+        extraShotAlreadyGranted: g.extraShotGrantedThisTurn,
+        passDisabled: !passModeRef.current,
+        activeAbility: curArmed ?? undefined,
+      };
+    }
+
+    // Consume armed ability if used on this shot
+    if (curArmed) {
+      setUsedAbilities((prev) => ({
+        ...prev,
+        [activeTeam]: { ...prev[activeTeam], [curArmed]: true },
+      }));
+      setArmedAbility(null);
+      armedAbilityRef.current = null;
+    }
+
+    // Shooter loses -7 stamina; teammates who didn't shoot passively recover +2 stamina
+    const updateTeamStamina = (prev: PlayerMatchSlot[]) =>
+      prev.map((s, idx) => {
+        if (idx === activeLocalIdx) {
+          return { ...s, stamina: Math.max(20, s.stamina - 7) };
+        }
+        return { ...s, stamina: Math.min(100, s.stamina + 2) };
+      });
+
+    if (activeTeam === 0) {
+      setMySlots(updateTeamStamina);
+      g.stats.shotsA += 1;
+    } else {
+      setOppSlots(updateTeamStamina);
+      g.stats.shotsB += 1;
+    }
+    g.lastScorerDiskIdx = diskIdx;
+    g.shotResolved = false;
+    g.closingDefenderIndices = [];
+    g.physicsAccumulator = 0;
+
+    sound.playKick(pullDist / MAX_PULL_DISTANCE);
+    g.phase = 'move';
+    setStatusMessage('⚽ Top hareket halinde, pozisyon tamamlanıyor...');
+  };
+
+  const handleSelectRoleButton = (roleIdx: number) => {
+    const g = gameRef.current;
+    if (g.phase !== 'aim') return;
+    if (g.turn === 1 && !isTwoPlayerRef.current) return;
+    if (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex !== roleIdx) return;
+    updateSelectedPlayer(roleIdx, true);
+    const slots = g.turn === 0 ? mySlotsRef.current : oppSlotsRef.current;
+    const slot = slots[roleIdx];
+    sound.playSelection();
+    haptics.vibrateTap();
+    if (slot) {
+      setStatusMessage(
+        `${slot.number} ${slot.name} (${slot.roleTitle}) seçildi — Sahada sürükleyerek nişan alın!`
+      );
+    }
+  };
+
+  // Active Team Formation Change (Queues formation for next kickoff/halftime instead of mid-play teleporting)
+  const handleFormationSelect = (formIdx: number) => {
+    const newForm = teamFormations[formIdx];
+    if (!newForm) return;
+    const g = gameRef.current;
+    const activeTeam: 0 | 1 = isTwoPlayerRef.current && g.turn === 1 ? 1 : 0;
+    const isAtHalftime = g.phase === 'halftime_pause' || showHalftimeModal;
+
+    if (activeTeam === 0) {
+      if (onChangeFormation) onChangeFormation(formIdx);
+      if (isAtHalftime) {
+        setCurrentFormation(newForm);
+        currentFormationRef.current = newForm;
+        pendingFormationRef.current = null;
+        setPendingFormation(null);
+      } else {
+        pendingFormationRef.current = newForm;
+        setPendingFormation(newForm);
+      }
+    } else {
+      if (isAtHalftime) {
+        setCurrentOppFormation(newForm);
+        oppFormationRef.current = newForm;
+        pendingOppFormationRef.current = null;
+        setPendingOppFormation(null);
+      } else {
+        pendingOppFormationRef.current = newForm;
+        setPendingOppFormation(newForm);
+      }
+    }
+
+    setShowTacticsModal(false);
+    sound.playSelection();
+    haptics.vibrateTap();
+    if (isAtHalftime) {
+      setPassBanner(
+        `📋 Devre Arası Dizilişi Güncellendi (${activeTeam === 0 ? myTeam.n : oppTeam.n}): ${newForm.shortLabel}`
+      );
+    } else {
+      setPassBanner(
+        `📋 Yeni diziliş (${newForm.shortLabel}) bir sonraki santra / devre arasında uygulanacak`
+      );
+    }
+    setTimeout(() => setPassBanner(null), 2400);
+  };
+
+  const handleRestartMatch = () => {
+    const g = gameRef.current;
+    const totSecs = totalMatchSecondsRef.current;
+    g.score = [0, 0];
+    g.matchTimer = totSecs;
+    g.halftimeTriggered = false;
+    g.extraTimeTriggered = false;
+    g.physicsAccumulator = 0;
+    g.penaltyBoxReturnAnim = null;
+    g.stats = {
+      shotsA: 0,
+      shotsB: 0,
+      passesA: 0,
+      passesB: 0,
+      savesA: 0,
+      savesB: 0,
+      possessionA: 1,
+      possessionB: 1,
+      goalsList: [],
+      mvpName: '',
+      mvpTeamName: '',
+      mvpReason: '',
+    };
+    pendingFormationRef.current = null;
+    pendingOppFormationRef.current = null;
+    setPendingFormation(null);
+    setPendingOppFormation(null);
+    setShowHalftimeModal(false);
+    setScore([0, 0]);
+    lastDisplayedMatchTimeRef.current = totSecs;
+    setMatchTimeLeft(totSecs);
+    setIsExtraTime(false);
+    setPenaltyState(null);
+    penaltyStateRef.current = null;
+    setSummaryData(null);
+    setIsPaused(false);
+    setMySlots(createInitialSlots(myTeam.id, teamSize));
+    setOppSlots(createInitialSlots(oppTeam.id, teamSize));
+    setSubsRemaining(3);
+    setUsedSubIds([]);
+    setSubsRemainingB(3);
+    setUsedSubIdsB([]);
+    setUsedAbilities({
+      0: { super_shot: false, curved_pass: false },
+      1: { super_shot: false, curved_pass: false },
+    });
+    setArmedAbility(null);
+    if (isFreeKickModeRef.current) {
+      freeKickShotIdxRef.current = 0;
+      freeKickScoreRef.current = 0;
+      freeKickStreakRef.current = 0;
+      freeKickGoalsRef.current = 0;
+      freeKickTargetHitsRef.current = 0;
+      setFreeKickShotIdx(0);
+      setFreeKickScore(0);
+      setFreeKickStreak(0);
+      setFreeKickGoals(0);
+      setFreeKickTargetHits(0);
+      setFreeKickNewRecord(false);
+      setFreeKickSummaryOpen(false);
+      setupFreeKickAttempt(0);
+    } else {
+      setupPositions(0, 'KULLANICI_YENIDEN_BASLAT');
+    }
+    sound.playWhistle(true);
+  };
+
+  const footballMinute = formatFootballMatchMinute(
+    matchTimeLeft,
+    totalMatchSeconds,
+    isExtraTime
+  );
+
+  const activeHumanTeam: 0 | 1 = isTwoPlayer && turn === 1 ? 1 : 0;
+  const activeSlots = activeHumanTeam === 0 ? mySlots : oppSlots;
+  const activeTeamObj = activeHumanTeam === 0 ? myTeam : oppTeam;
+  const activeSubsRemaining = activeHumanTeam === 0 ? subsRemaining : subsRemainingB;
+  const activeUsedSubIds = activeHumanTeam === 0 ? usedSubIds : usedSubIdsB;
+  const activeDisplayedFormation =
+    activeHumanTeam === 0 ? currentFormation : currentOppFormation;
+  const activePendingFormation =
+    activeHumanTeam === 0 ? pendingFormation : pendingOppFormation;
+  const isHumanTurnNow = turn === 0 || isTwoPlayer;
+  const selectedSlot = activeSlots[selectedPlayerIdx] || activeSlots[activeSlots.length - 1];
+  const selectedStats = getPlayerEffectiveStats(
+    selectedPlayerIdx,
+    activeTeamObj.r,
+    selectedSlot?.stamina ?? 100,
+    teamSize,
+    selectedSlot?.statsBonus
+  );
+
+  const cameraShortLabel =
+    settings.cameraMode === 'tactical'
+      ? 'Taktik'
+      : settings.cameraMode === 'follow'
+      ? 'Top Takibi'
+      : settings.cameraMode === 'action'
+      ? 'Aksiyon'
+      : settings.cameraMode === 'topdown'
+      ? 'Kuşbakışı'
+      : settings.cameraMode === 'turntable'
+      ? '180° Tur'
+      : 'Yayın';
 
   return (
-    <div className="relative flex flex-col items-center justify-between h-dvh w-full bg-gradient-to-b from-stone-950 via-stone-900 to-stone-950 select-none overflow-hidden text-stone-100 safe-area-match">
-      {/* Play Store Broadcast Top HUD */}
-      <header className="w-full max-w-xl px-3 pt-2 pb-1.5 z-20 flex flex-col gap-1.5 bg-stone-950/90 border-b border-stone-800/80 shadow-lg backdrop-blur-md">
-        <div className="flex items-center justify-between text-xs text-stone-300 font-semibold px-0.5">
-          <span className="flex items-center gap-1.5 bg-stone-900/90 border border-stone-800 px-2.5 py-1 rounded-lg text-[11px] font-bold text-stone-200 truncate max-w-[135px]">
-            <Trophy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="truncate">{roundLabel}</span>
-          </span>
-
-          <div className="flex items-center gap-1.5">
-            <span className="bg-emerald-950/90 text-emerald-300 px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold border border-emerald-800/80 shadow-xs">
-              ⏱️ {formatTimeMMSS(remainingSeconds)}
-            </span>
-            <span
-              className={`px-2 py-1 rounded-lg font-mono text-[11px] font-black border flex items-center gap-1 transition-colors shadow-xs ${
-                turnTimerDisplay <= 3
-                  ? 'bg-rose-950/95 text-rose-300 border-rose-600 animate-pulse'
-                  : 'bg-amber-950/90 text-amber-300 border-amber-700/80'
-              }`}
-              title="10 Saniye Vuruş Süresi"
-            >
-              <Timer className="w-3 h-3" />
-              {turnTimerDisplay}s
-            </span>
-            <span className="bg-stone-900 text-stone-300 px-2 py-1 rounded-lg font-mono text-[11px] font-black border border-stone-800">
-              {formatFootballMatchMinute(remainingSeconds, MATCH_DURATION_SECONDS, isExtraTime)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => {
-                const current = loadSettings();
-                const updated = saveSettings({
-                  ...current,
-                  aimGuideEnabled: !current.aimGuideEnabled,
-                });
-                setAimGuideEnabled(updated.aimGuideEnabled);
-                gameStateRef.current.aimGuideEnabled = updated.aimGuideEnabled;
-              }}
-              aria-label={aimGuideEnabled ? 'Top Yönü Göstergesini Kapat' : 'Top Yönü Göstergesini Aç'}
-              title={aimGuideEnabled ? 'Top Yönü Göstergesi: Açık' : 'Top Yönü Göstergesi: Kapalı'}
-              className={`min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl border transition-colors ${
-                aimGuideEnabled
-                  ? 'bg-violet-950/90 border-violet-600 text-violet-300 hover:bg-violet-900/80'
-                  : 'bg-stone-900 hover:bg-stone-800 border-stone-800 text-stone-500'
-              }`}
-            >
-              <Crosshair className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setShowTacticsModal(true)}
-              aria-label="Mevki ve Taktik Bilgisi"
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-stone-200 transition-colors"
-              title="Mevki Özellikleri"
-            >
-              <Info className="w-4 h-4 text-emerald-400" />
-            </button>
-            <button
-              onClick={toggleMute}
-              aria-label={isMuted ? 'Sesi Aç' : 'Sesi Kapat'}
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-stone-200 transition-colors"
-            >
-              {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-stone-300" />}
-            </button>
-            <button
-              onClick={() => {
-                const next = !isPaused;
-                setIsPaused(next);
-                gameStateRef.current.isPaused = next;
-                lastTimeRef.current = performance.now();
-                lastHeartbeatTimeRef.current = performance.now();
-                physicsAccumulatorRef.current = 0;
-                document.body.dataset.state = next ? 'paused' : 'playing';
-              }}
-              aria-label={isPaused ? 'Devam Et' : 'Duraklat'}
-              className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-stone-200 transition-colors"
-            >
-              {isPaused ? <Play className="w-4 h-4 text-emerald-400" /> : <Pause className="w-4 h-4 text-stone-300" />}
-            </button>
-            {isDebugUrl && (
+    <div className="flex flex-col items-center justify-between w-full h-full bg-zinc-950 select-none overflow-hidden">
+      {/* Top Broadcast Scoreboard Bar */}
+      <div className="w-full bg-zinc-900/95 border-b border-zinc-800 px-2.5 py-1.5 z-10 shadow-lg shrink-0">
+        <div className="max-w-3xl mx-auto flex flex-col gap-1">
+          {/* Row 1: Round & Full Formation Name + 3 Simplified Controls */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+              <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded">
+                {roundLabel}
+              </span>
               <button
-                onClick={() => setShowDiagnostics((prev) => !prev)}
-                aria-label="Tanılama Paneli"
-                className="min-w-[38px] min-h-[38px] rounded-xl bg-stone-900 border border-stone-800 text-amber-400 flex items-center justify-center"
+                onClick={() => setShowTacticsModal(true)}
+                className="text-[10px] font-bold text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 px-2 py-0.5 rounded cursor-pointer transition-colors"
+                title="Diziliş ve Taktiği Değiştir"
               >
-                <Activity className="w-4 h-4" />
+                📋 {activeDisplayedFormation.shortLabel}
+                {activePendingFormation ? ` ➔ ${activePendingFormation.shortLabel}` : ''}
               </button>
-            )}
-          </div>
-        </div>
-
-        {/* TV Broadcast Scoreboard */}
-        <div className="flex items-center justify-between bg-gradient-to-r from-stone-900 via-stone-950 to-stone-900 rounded-2xl py-2 px-3.5 border border-stone-800/90 shadow-inner">
-          <div className="flex items-center gap-2.5 flex-1 min-w-0">
-            <div className="p-0.5 rounded-md bg-stone-800/80 border border-stone-700/60 shrink-0">
-              <TeamFlag flag={teamA.f} className="w-7 h-5" />
+              {resolvedKits.isClashResolved && (
+                <span className="text-[9px] font-bold text-sky-300 bg-sky-500/10 border border-sky-500/30 px-1.5 py-0.5 rounded">
+                  👕 Deplasman Forması
+                </span>
+              )}
+              {isExtraTime && (
+                <span className="text-[10px] bg-amber-500 text-zinc-950 px-1.5 py-0.5 rounded font-black">
+                  UZATMA
+                </span>
+              )}
             </div>
-            <div className="min-w-0">
-              <span className="font-black text-sm text-white truncate block tracking-tight">{teamA.n}</span>
-              <span className="text-[10px] text-emerald-400 font-bold block truncate">
-                {userFormation.shortLabel}
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={cycleCameraMode}
+                title="Kamera Açısını Değiştir (6 Kamera Modu)"
+                className="h-8 px-2.5 rounded-lg flex items-center gap-1 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[11px] font-bold transition-colors cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 shrink-0" />
+                <span>{cameraShortLabel}</span>
+              </button>
+
+              <button
+                onClick={() => handleUpdateSettings({ soundEnabled: !settings.soundEnabled })}
+                title={settings.soundEnabled ? 'Sesi Kapat' : 'Sesi Aç'}
+                className="w-8 h-8 rounded-lg flex items-center justify-center bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors cursor-pointer border border-zinc-700"
+              >
+                {settings.soundEnabled ? (
+                  <Volume2 className="w-4 h-4" />
+                ) : (
+                  <VolumeX className="w-4 h-4 text-red-400" />
+                )}
+              </button>
+
+              <button
+                onClick={() => setIsPaused(true)}
+                aria-label="Menü ve Duraklat"
+                title="Duraklat & Maç Menüsü"
+                className="h-8 px-2.5 rounded-lg flex items-center gap-1 bg-zinc-800 hover:bg-zinc-700 text-amber-400 text-[11px] font-black border border-zinc-700 transition-colors cursor-pointer"
+              >
+                <Pause className="w-3.5 h-3.5" />
+                <span>Menü</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Full Team Names & Scoreboard (With Resolved Kit Colors) */}
+          <div className="flex items-center justify-between gap-2 bg-zinc-950/90 px-3 py-1 rounded-xl border border-zinc-800">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <span
+                className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40 shadow-sm"
+                style={{
+                  background: `linear-gradient(135deg, ${resolvedKits.homePrimary} 50%, ${resolvedKits.homeSecondary} 50%)`,
+                }}
+              />
+              <TeamFlag flag={myTeam.f} className="w-5 h-3.5" />
+              <span className="font-black text-xs sm:text-sm text-white leading-tight break-words">
+                {myTeam.n}
               </span>
             </div>
-          </div>
 
-          <div className="px-3.5 py-0.5 mx-2 rounded-xl bg-stone-900 border border-stone-700/80 text-center shadow-md">
-            <span className="font-black text-xl sm:text-2xl tracking-widest text-white font-mono">
-              {score[0]} - {score[1]}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-end gap-2.5 flex-1 min-w-0 text-right">
-            <div className="min-w-0">
-              <span className="font-black text-sm text-white truncate block tracking-tight">{teamB.n}</span>
-              <span className="text-[10px] text-amber-400 font-bold block truncate">
-                {botFormation.shortLabel}
+            <div className="flex items-center gap-2.5 shrink-0 px-2">
+              <span className="text-lg sm:text-xl font-black text-amber-400 font-mono leading-none">
+                {score[0]} - {score[1]}
               </span>
+              <div className="flex items-center gap-1 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">
+                <span className="text-[11px] font-mono font-black text-emerald-400">
+                  {footballMinute}
+                </span>
+                <span className="text-zinc-600 text-[10px]">|</span>
+                <span
+                  className={`text-[11px] font-mono font-bold ${
+                    turnTimeLeft <= 3 ? 'text-red-400 animate-pulse' : 'text-zinc-300'
+                  }`}
+                >
+                  {turnTimeLeft}sn
+                </span>
+              </div>
             </div>
-            <div className="p-0.5 rounded-md bg-stone-800/80 border border-stone-700/60 shrink-0">
-              <TeamFlag flag={teamB.f} className="w-7 h-5" />
+
+            <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1 text-right">
+              <span className="font-black text-xs sm:text-sm text-white leading-tight break-words">
+                {oppTeam.n}
+              </span>
+              <TeamFlag flag={oppTeam.f} className="w-5 h-3.5" />
+              <span
+                className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40 shadow-sm"
+                style={{
+                  background: `linear-gradient(135deg, ${resolvedKits.awayPrimary} 50%, ${resolvedKits.awaySecondary} 50%)`,
+                }}
+              />
             </div>
           </div>
         </div>
-      </header>
+      </div>
 
-      {/* Main Pitch Stage */}
-      <main
-        ref={containerRef}
-        className="relative flex-1 w-full max-w-xl flex items-center justify-center overflow-hidden p-1 touch-none will-change-transform"
-      >
-        <canvas
-          ref={canvasRef}
-          width={WORLD_WIDTH}
-          height={WORLD_HEIGHT}
+      {/* Main 3D WebGL Stadium & Pitch Area */}
+      <div className="relative flex-1 w-full flex items-center justify-center overflow-hidden bg-zinc-950">
+        <div
+          ref={mount3DRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          className="w-auto h-full max-h-[85vh] aspect-[500/820] shadow-2xl rounded-xl cursor-crosshair border-2 border-stone-800"
-          style={{
-            transform: 'translateZ(0)',
-          }}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onWheel={handleWheel}
+          className="w-full h-full touch-none cursor-grab active:cursor-grabbing"
         />
 
-        {/* Goal celebration banner overlay */}
-        {goalBanner && (
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-30">
-            <div className="animate-bounce bg-black/90 border-4 border-amber-400 rounded-3xl px-8 py-5 shadow-2xl text-center transform scale-110">
-              <span className="block text-4xl sm:text-5xl font-black text-amber-300 drop-shadow-md">
-                ⚽ {goalBanner}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {/* Compact Top-Corner Turn/Status Tag (Requirement 4: small 11-12px semi-transparent corner tag) */}
-        {passBanner && (
-          <div className="absolute top-2.5 right-3 z-25 pointer-events-none">
-            <div
-              className={`px-2.5 py-1 rounded-md font-semibold text-[11px] leading-none shadow-md flex items-center gap-1.5 border backdrop-blur-xs transition-opacity ${
-                passBanner.type === 'turnover'
-                  ? 'bg-stone-900/75 text-amber-200 border-amber-700/50'
-                  : passBanner.type === 'shot'
-                  ? 'bg-stone-900/75 text-sky-200 border-sky-700/50'
-                  : passBanner.type === 'alert'
-                  ? 'bg-rose-950/80 text-rose-200 border-rose-700/60'
-                  : 'bg-emerald-950/80 text-emerald-200 border-emerald-700/60'
-              }`}
-            >
+        {/* Full-Text Top Notification Banner (Fixed h-9 height to prevent layout shifts, zero backdrop-blur over WebGL) */}
+        <div className="absolute top-2 inset-x-2 flex flex-col items-center gap-1 pointer-events-none z-20">
+          <div className="max-w-lg w-full h-9 min-h-[36px] max-h-[36px] overflow-hidden bg-zinc-950/92 border border-zinc-700/80 px-3 rounded-xl shadow-lg flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
               <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  passBanner.type === 'turnover'
-                    ? 'bg-amber-400'
-                    : passBanner.type === 'alert'
-                    ? 'bg-rose-400'
-                    : 'bg-emerald-400'
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  turn === 0 ? 'bg-amber-400 animate-ping' : 'bg-cyan-400 animate-ping'
                 }`}
               />
-              <span>{passBanner.text}</span>
+              <span className="text-[11px] sm:text-xs font-bold text-zinc-100 truncate">
+                {statusMessage}
+              </span>
             </div>
+            <button
+              onClick={() => setShowTutorialModal(true)}
+              className="pointer-events-auto shrink-0 text-[10px] font-bold text-sky-300 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer"
+              title="Halka Renkleri ve Oyun Rehberi"
+            >
+              <HelpCircle className="w-3 h-3" />
+              <span>Rehber</span>
+            </button>
           </div>
-        )}
 
-        {/* Diagnostic / Debug Mode Overlay */}
-        {showDiagnostics && (
-          <div className="absolute top-2 left-2 right-2 z-35 bg-stone-950/95 border-2 border-amber-500/80 rounded-2xl p-3 shadow-2xl backdrop-blur-md text-[11px] font-mono select-text max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-2 mb-2 border-b border-stone-800">
-              <div className="flex items-center gap-1.5 font-bold text-amber-400 text-xs">
-                <Bug className="w-4 h-4 text-amber-400 animate-pulse" />
-                <span>Canlı Tanılama Modu (Android APK / Performans)</span>
-              </div>
-              <button
-                onClick={() => setShowDiagnostics(false)}
-                className="min-h-[44px] px-3 py-1 rounded bg-stone-800 hover:bg-stone-700 text-stone-300 text-xs font-sans font-bold"
-              >
-                ✕ Kapat
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 text-stone-300">
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">KARE / ZAMAN</span>
-                <span className="text-emerald-400 font-black text-sm block">
-                  {diagnosticData.fps} FPS
-                </span>
-                <span className="text-stone-400 text-[11px]">
-                  Δt: {diagnosticData.frameDeltaMs} ms ({Math.round(1000 / (diagnosticData.fps || 60))}ms hedef)
-                </span>
-              </div>
-
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">DÖNGÜ (rAF) DURUMU</span>
-                <div className="flex items-center gap-1">
-                  <span className={`w-2 h-2 rounded-full ${diagnosticData.rAFRunning ? 'bg-emerald-500 animate-ping' : 'bg-rose-500'}`} />
-                  <span className="font-bold text-stone-200">
-                    {diagnosticData.rAFRunning ? 'Aktif Çalışıyor' : 'DURDU!'}
+          {/* "🎯 Frikik & Hedef" 10-Shot Training Mode Top HUD & Curve (Falso) Selector */}
+          {isFreeKickMode && (
+            <div className="max-w-lg w-full bg-zinc-950/92 border border-amber-400/70 px-3 py-2 rounded-2xl shadow-xl pointer-events-auto flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/50 text-amber-300 font-black">
+                    🎯 ATIŞ {freeKickShotIdx + 1} / 10
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-black">
+                    PUAN: {freeKickScore}
                   </span>
                 </div>
-                <span className="text-stone-400 text-[11px]">
-                  Kare Sayacı: #{diagnosticData.rAFCount}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`px-2 py-0.5 rounded-md font-black border ${
+                      freeKickStreak >= 2
+                        ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
+                        : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                    }`}
+                  >
+                    🔥 KOMBO x
+                    {freeKickStreak <= 1
+                      ? '1'
+                      : freeKickStreak === 2
+                      ? '1.5'
+                      : freeKickStreak === 3
+                      ? '2'
+                      : '3'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-700 text-sky-300 font-bold text-[11px]">
+                    🏆 REKOR: {freeKickHighScore}
+                  </span>
+                </div>
               </div>
 
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">FİZİK SİMÜLASYONU</span>
-                <span className="font-bold text-cyan-400 text-xs block">
-                  {diagnosticData.substepsThisFrame} Adım/Kare (120Hz DT)
+              <div className="flex items-center justify-between gap-2 pt-0.5 border-t border-zinc-800/80">
+                <span className="text-[10px] font-black uppercase tracking-wider text-zinc-300">
+                  🌀 ŞUT FALSOSU (KAVİS):
                 </span>
-                <span className="text-stone-400 text-[11px]">
-                  Akümülatör: {diagnosticData.physicsAccumulatorMs} ms
-                </span>
-              </div>
-
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">TOP HAREKETİ</span>
-                <span className="font-bold text-amber-300 text-xs block">
-                  Hız: {diagnosticData.ballSpeed} px/s
-                </span>
-                <span className="text-stone-400 text-[11px]">
-                  Konum: ({diagnosticData.ballPos.x}, {diagnosticData.ballPos.y})
-                </span>
-              </div>
-
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">OYUN FAZI</span>
-                <span className="font-bold text-indigo-300 text-xs block">
-                  Faz: {diagnosticData.phase}
-                </span>
-                <span className="text-stone-400 text-[11px]">
-                  Sıra: {diagnosticData.turn === 0 ? 'Sen (0)' : 'Rakip (1)'}
-                </span>
-              </div>
-
-              <div className="bg-stone-900/80 p-2 rounded-xl border border-stone-800">
-                <span className="text-stone-500 block text-[11px] font-bold">WEBVIEW GÜVENCESİ</span>
-                <span className="font-bold text-stone-200 text-xs block">
-                  Watchdog Tetik: {diagnosticData.heartbeatTicks}
-                </span>
-                <span className="text-emerald-400 text-[11px]">
-                  Duraklama Koruması: Aktif
-                </span>
+                <div className="grid grid-cols-3 gap-1.5 flex-1 max-w-[240px]">
+                  {(
+                    [
+                      { id: 'left', label: '↩️ Sol Falso' },
+                      { id: 'straight', label: '⬆️ Düz Şut' },
+                      { id: 'right', label: '↪️ Sağ Falso' },
+                    ] as const
+                  ).map((cOpt) => (
+                    <button
+                      key={cOpt.id}
+                      type="button"
+                      onClick={() => {
+                        setFreeKickCurve(cOpt.id);
+                        sound.playSelection();
+                      }}
+                      className={`py-1 px-2 rounded-lg text-[10px] font-black border transition-all cursor-pointer ${
+                        freeKickCurve === cOpt.id
+                          ? 'bg-sky-500 text-zinc-950 border-sky-300 shadow'
+                          : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                      }`}
+                    >
+                      {cOpt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
+          )}
 
-            <div className="mt-2.5 p-2 bg-stone-900/90 rounded-xl border border-stone-800 text-[11px]">
-              <span className="text-amber-400 font-bold block mb-1">ALT SİSTEM SAĞLIK TESTİ:</span>
-              <div className="flex flex-wrap gap-2 text-stone-300">
-                <span className="bg-emerald-950/80 text-emerald-300 px-2 py-0.5 rounded border border-emerald-800">
-                  Animasyon (rAF): ÇALIŞIYOR
+          {/* Live 3D Physics Penalty Shootout Compact Top HUD Scoreboard + Keeper Dive Controls */}
+          {penaltyState && penaltyState.active && (
+            <div className="max-w-lg w-full bg-zinc-950/92 border-2 border-amber-400 px-3.5 py-2 rounded-2xl shadow-2xl pointer-events-auto">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-[10px] font-black uppercase tracking-widest text-amber-400">
+                  🎯 {STRINGS.penalties.title} • {penaltyState.round}. TUR
                 </span>
-                <span className={`px-2 py-0.5 rounded border ${
-                  diagnosticData.phase === 'move'
-                    ? diagnosticData.ballSpeed > 0
-                      ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
-                      : 'bg-amber-950/80 text-amber-300 border-amber-800'
-                    : 'bg-stone-800 text-stone-300 border-stone-700'
-                }`}>
-                  Fizik Motoru: {diagnosticData.phase === 'move' ? (diagnosticData.ballSpeed > 0 ? 'HESAPLIYOR' : 'DURMA NOKTASINDA') : 'BEKLEMEDE'}
-                </span>
-                <span className="bg-emerald-950/80 text-emerald-300 px-2 py-0.5 rounded border border-emerald-800">
-                  Canvas Çizimi: ÇİZİLİYOR
+                <span className="text-xs font-black text-white font-mono bg-zinc-900 px-2.5 py-0.5 rounded-lg border border-zinc-700">
+                  {myTeam.n} {penaltyState.myPenScore} - {penaltyState.oppPenScore} {oppTeam.n}
                 </span>
               </div>
-              <div className="mt-1.5 text-stone-400">
-                Son JS Hatası: <span className={diagnosticData.lastError ? 'text-rose-400 font-bold' : 'text-stone-500'}>
-                  {diagnosticData.lastError || 'Yok (Temiz)'}
-                </span>
+              <div className="grid grid-cols-2 gap-2 text-[11px] mb-1">
+                <div className="flex items-center justify-between bg-zinc-900/90 px-2.5 py-1 rounded-lg border border-zinc-800">
+                  <span className="font-bold text-zinc-200 truncate">{myTeam.n}</span>
+                  <div className="flex gap-1">
+                    {[0, 1, 2, 3, 4].map((i) => {
+                      const res = penaltyState.historyA[i];
+                      return (
+                        <span
+                          key={i}
+                          className={`w-3 h-3 rounded-full border ${
+                            res === 'goal'
+                              ? 'bg-emerald-500 border-emerald-300'
+                              : res === 'miss'
+                              ? 'bg-red-500 border-red-300'
+                              : 'bg-zinc-800 border-zinc-700'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between bg-zinc-900/90 px-2.5 py-1 rounded-lg border border-zinc-800">
+                  <span className="font-bold text-zinc-200 truncate">{oppTeam.n}</span>
+                  <div className="flex gap-1">
+                    {[0, 1, 2, 3, 4].map((i) => {
+                      const res = penaltyState.historyB[i];
+                      return (
+                        <span
+                          key={i}
+                          className={`w-3 h-3 rounded-full border ${
+                            res === 'goal'
+                              ? 'bg-emerald-500 border-emerald-300'
+                              : res === 'miss'
+                              ? 'bg-red-500 border-red-300'
+                              : 'bg-zinc-800 border-zinc-700'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
+              <div className="text-[11px] font-bold text-amber-200 text-center">
+                {penaltyState.lastResultText}
+              </div>
+
+              {/* 2-Player Keeper Choice Stage OR 1-Player Keeper Quick Dive Buttons */}
+              {(penaltyState.stage === 'keeper_choice' ||
+                (!isTwoPlayer &&
+                  penaltyState.kickingTeam === 1 &&
+                  penaltyState.stage === 'shooter_aim')) && (
+                <div className="mt-2 pt-2 border-t border-zinc-800 flex flex-col gap-1.5">
+                  <div className="text-[10px] font-black uppercase tracking-wider text-center text-sky-300">
+                    {penaltyState.stage === 'keeper_choice'
+                      ? `🧤 ${
+                          penaltyState.kickingTeam === 0 ? oppTeam.n : myTeam.n
+                        } Kalecisi: Atlayacağınız Köşeyi Seçin!`
+                      : '🧤 Kaleci Köşe Seçimi (veya Kalede Parmağınızla Kaydırın)'}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handlePenaltyKeeperDiveChoice('left')}
+                      className="py-2 px-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 active:scale-95 border border-sky-400/60 text-sky-200 font-black text-xs cursor-pointer transition-all"
+                    >
+                      ⬅️ SOLA ATLA
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePenaltyKeeperDiveChoice('center')}
+                      className="py-2 px-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 active:scale-95 border border-amber-400/60 text-amber-200 font-black text-xs cursor-pointer transition-all"
+                    >
+                      ⬆️ ORTADA KAL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePenaltyKeeperDiveChoice('right')}
+                      className="py-2 px-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 active:scale-95 border border-sky-400/60 text-sky-200 font-black text-xs cursor-pointer transition-all"
+                    >
+                      ➡️ SAĞA ATLA
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Headless Automated Test Report Overlay (?autotest=1) */}
-        {autotestReport && (
-          <div className="absolute top-2 left-2 right-2 z-40 bg-stone-950/95 border-2 border-emerald-500 rounded-2xl p-4 shadow-2xl backdrop-blur-md text-xs font-mono select-text max-h-[88vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-2 mb-2 border-b border-stone-800">
-              <div className="flex items-center gap-2 font-bold text-emerald-400 text-sm">
-                <span>⚽ 30 Maçlık Otomatik Test Raporu</span>
-                <span className="bg-emerald-950 text-emerald-300 text-[10px] px-2 py-0.5 rounded-full border border-emerald-700">
-                  {autotestReport.totalViolations === 0 ? 'TÜM TESTLER GEÇTİ (0 İHLAL)' : `${autotestReport.totalViolations} İHLAL`}
+          {/* First-Match Ring Colors Mini Guide Pill */}
+          {showMiniRingLegend && !penaltyState && (
+            <div className="max-w-lg w-full bg-zinc-900/95 border border-amber-500/40 px-2.5 py-1 rounded-lg shadow-md flex items-center justify-between gap-2 pointer-events-auto">
+              <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-bold text-zinc-200">
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block shadow-[0_0_6px_#fbbf24]" />
+                  Sarı: Seçili Oyuncu
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block" />
+                  Yeşil: Pas Hedefi
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-full bg-sky-400 inline-block" />
+                  Mavi: Takımımız
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" />
+                  Kırmızı: Rakip
                 </span>
               </div>
               <button
-                onClick={() => setAutotestReport(null)}
-                className="px-2.5 py-1 rounded bg-stone-800 hover:bg-stone-700 text-stone-300 text-xs font-bold"
+                onClick={() => {
+                  setShowMiniRingLegend(false);
+                  handleUpdateSettings({ tutorialSeen: true });
+                }}
+                className="text-zinc-400 hover:text-white p-0.5 cursor-pointer"
+                title="Gizle"
               >
-                ✕ Kapat
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
+          )}
 
-            <div className="grid grid-cols-2 gap-2 mb-3">
-              <div className="bg-stone-900 p-2 rounded-lg border border-stone-800">
-                <span className="text-stone-400 block text-[10px]">Oynanan Maç:</span>
-                <span className="text-white font-bold text-sm">{autotestReport.totalMatches} Maç (Kolay/Normal/Zor)</span>
-              </div>
-              <div className="bg-stone-900 p-2 rounded-lg border border-stone-800">
-                <span className="text-stone-400 block text-[10px]">Toplam Gol / Ort:</span>
-                <span className="text-white font-bold text-sm">{autotestReport.totalGoals} ({autotestReport.averageGoalsPerMatch}/maç)</span>
-              </div>
+          {/* Event / Ability / Pass Banner */}
+          {passBanner && !goalBanner && (
+            <div className="bg-emerald-500/95 text-zinc-950 font-black text-xs sm:text-sm px-4 py-1.5 rounded-xl shadow-xl border border-emerald-200">
+              {passBanner}
             </div>
+          )}
 
-            <div className="space-y-1.5 text-[11px]">
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>1. Oyuncuların kalıcı iç içe geçmesi (overlap):</span>
-                <span className={autotestReport.violationsByRule.permanentPlayerOverlap === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.permanentPlayerOverlap} (0)
-                </span>
+          {/* Pinch Zoom Indicator */}
+          {zoomIndicator !== null && (
+            <div className="bg-zinc-900/90 text-sky-300 text-[11px] font-black px-3 py-1 rounded-lg border border-sky-500/40">
+              🔍 Yakınlaştırma: %{zoomIndicator}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom-Right Cancel Shot Zone / Indicator while dragging */}
+        {dragCancelUi.active && (
+          <div className="absolute bottom-3 right-3 z-30 flex items-center gap-2">
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                handleCancelShot();
+              }}
+              onPointerEnter={(e) => {
+                if (e.buttons > 0 || e.pointerType === 'touch') {
+                  handleCancelShot();
+                }
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleCancelShot();
+              }}
+              className={`px-3 py-2 rounded-xl border text-[11px] font-black shadow-xl flex items-center gap-1.5 transition-all cursor-pointer ${
+                dragCancelUi.inCancelZone
+                  ? 'bg-zinc-800/95 border-zinc-500 text-zinc-300'
+                  : 'bg-red-950/90 hover:bg-red-900 border-red-500/70 text-red-200'
+              }`}
+            >
+              <X className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              <span>
+                {dragCancelUi.inCancelZone
+                  ? 'İptal Bölgesi (Bırakırsanız Vurmaz)'
+                  : 'İptal Et (Başlangıca Dön / Dokun)'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* C.11: 3-Second Slow-Motion Goal Replay & Celebration Overlay with "Atla ⏭️" Button */}
+        {goalBanner && (
+          <div className="absolute inset-x-0 top-16 flex flex-col items-center justify-center pointer-events-none z-30 px-4">
+            <div className="bg-zinc-950/92 border-2 border-amber-400 px-6 py-4 rounded-2xl text-center shadow-[0_0_50px_rgba(251,191,36,0.45)] max-w-md w-full">
+              <div className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-md mb-1 bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                {goalBanner.stage === 'replay'
+                  ? STRINGS.matchHud.slowMoReplayBadge
+                  : '🎉 STADYUM GOL KUTLAMASI'}
               </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>2. Rakip şutunun pas sayılması:</span>
-                <span className={autotestReport.violationsByRule.falsePassOnOpponentShot === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.falsePassOnOpponentShot} (0)
-                </span>
+              <div className="text-3xl sm:text-4xl font-black tracking-tighter text-white drop-shadow mb-1">
+                GOOOOL!
               </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>3. PASS_CONTACT_RADIUS dışından pas/ekstra hak:</span>
-                <span className={autotestReport.violationsByRule.outsidePassContactRadiusOrExtraTurn === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.outsidePassContactRadiusOrExtraTurn} (0)
-                </span>
+              <div
+                className="text-sm sm:text-base font-black uppercase tracking-wider px-3 py-0.5 rounded-lg inline-flex items-center gap-1.5 mb-1.5"
+                style={{ backgroundColor: goalBanner.color, color: '#fff' }}
+              >
+                <TeamFlag flag={goalBanner.teamFlag} className="w-5 h-3.5" />
+                <span>{goalBanner.teamName}</span>
               </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>4. PASS_MAX_DISTANCE üzerinde pas sayılması:</span>
-                <span className={autotestReport.violationsByRule.passOverMaxDistance === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.passOverMaxDistance} (0)
-                </span>
+              <div className="text-sm sm:text-base font-black text-amber-300">
+                ⚽ {goalBanner.jerseyNumber} {goalBanner.scorerName} • {goalBanner.minute}
               </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>5. Aynı vuruştan çift hak verilmesi:</span>
-                <span className={autotestReport.violationsByRule.negativeTurnCounterOrDoubleGrant === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.negativeTurnCounterOrDoubleGrant} (0)
-                </span>
-              </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>6. Topun 10sn hareketsiz kalıp sıranın ilerlememesi:</span>
-                <span className={autotestReport.violationsByRule.deadlockOver10s === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.deadlockOver10s} (0)
-                </span>
-              </div>
-              <div className="flex justify-between items-center p-1.5 bg-stone-900 rounded">
-                <span>7. Maçın tanımlanan sürede bitmesi:</span>
-                <span className={autotestReport.violationsByRule.invalidMatchDuration === 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                  {autotestReport.violationsByRule.invalidMatchDuration} (0)
-                </span>
+
+              <div className="mt-3 flex items-center justify-center">
+                <button
+                  onClick={handleSkipReplay}
+                  className="pointer-events-auto px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-white font-black text-xs rounded-xl border border-zinc-600 flex items-center gap-1.5 shadow-md cursor-pointer transition-all"
+                >
+                  <FastForward className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{STRINGS.matchHud.skipReplayBtn}</span>
+                </button>
               </div>
             </div>
           </div>
         )}
 
-        {/* Pause Modal Overlay */}
-        <PauseModal
-          isOpen={isPaused}
-          onResume={() => {
-            setIsPaused(false);
-            gameStateRef.current.isPaused = false;
-            lastTimeRef.current = performance.now();
-            lastHeartbeatTimeRef.current = performance.now();
-            physicsAccumulatorRef.current = 0;
-            document.body.dataset.state = 'playing';
-          }}
-          onOpenTactics={() => setShowTacticsModal(true)}
-          onQuitMatch={onQuitToTournament}
+        {/* 45th Minute Halftime Break Overlay Modal */}
+        {showHalftimeModal && !showSubModal && !showTacticsModal && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-40 p-4 overflow-y-auto touch-pan-y">
+            <div className="w-full max-w-md bg-zinc-900 border-2 border-amber-400 rounded-2xl p-5 text-white shadow-2xl text-center">
+              <div className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-md mb-1.5 bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                45&apos; İLK YARI SONU
+              </div>
+              <h3 className="text-2xl font-black tracking-tight text-white mb-1">
+                DEVRE ARASI
+              </h3>
+              <div className="inline-flex items-center justify-center gap-2 text-lg font-black text-amber-400 font-mono mb-3">
+                <TeamFlag flag={myTeam.f} className="w-5 h-3.5" />
+                <span>
+                  {myTeam.n} {score[0]} - {score[1]} {oppTeam.n}
+                </span>
+                <TeamFlag flag={oppTeam.f} className="w-5 h-3.5" />
+              </div>
+
+              <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 mb-4 text-xs text-zinc-200 space-y-1.5 text-left">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">⚡ Devre Arası Dinlenmesi:</span>
+                  <span className="font-black text-emerald-400">+%15 Kondisyon Yenilendi</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">📋 Aktif Diziliş ({activeTeamObj.n}):</span>
+                  <span className="font-black text-amber-300">
+                    {activeDisplayedFormation.shortLabel}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">🔄 Kalan Değişiklik Hakkı:</span>
+                  <span className="font-black text-sky-300">{activeSubsRemaining} Oyuncu</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 mb-3">
+                <button
+                  type="button"
+                  onClick={() => setShowSubModal(true)}
+                  className="py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span>Oyuncu Değiştir ({activeSubsRemaining})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTacticsModal(true)}
+                  className="py-2.5 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <span>📋 Diziliş Değiştir</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleStartSecondHalf}
+                className="w-full py-3 bg-amber-400 hover:bg-amber-300 active:scale-98 text-zinc-950 font-black rounded-xl text-sm shadow-lg transition-all cursor-pointer"
+              >
+                2. YARIYA BAŞLA ⚽
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Extra-Time Overlay */}
+        {extraTimeBanner && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/75 pointer-events-none z-30">
+            <div className="bg-zinc-900 border-2 border-amber-400 px-8 py-6 rounded-2xl text-center shadow-2xl">
+              <div className="text-xs font-bold uppercase tracking-widest text-amber-400 mb-1">
+                90&apos; NORMAL SÜRE SONU
+              </div>
+              <div className="text-3xl font-black text-white mb-2">UZATMA DEVRESİ</div>
+              <div className="text-sm text-zinc-300">
+                Eleme turunda eşitlik bozulmadı! Altın gol uzatma devresi başlıyor.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Modular Match Summary & Rematch Modal */}
+        <MatchSummaryModal
+          summaryData={summaryData}
+          myTeam={myTeam}
+          oppTeam={oppTeam}
+          isTwoPlayer={isTwoPlayer}
+          onRematch={handleRestartMatch}
+          onFinish={onMatchEnd}
         />
 
-        {/* Penalty Shootout Overlay */}
-        {penaltyState && (
-          <div className="absolute inset-0 z-40 bg-stone-950/95 flex flex-col items-center justify-center p-4 text-center">
-            <h3 className="text-2xl font-black text-amber-400 mb-1">⚽ Penaltı Atışları</h3>
-            <p className="text-xs text-stone-300 mb-4">Uzatma eşitlikle bitti. Şampiyon penaltılarla belirleniyor!</p>
-
-            <div className="w-full max-w-sm bg-stone-900 p-4 rounded-2xl border border-stone-800 mb-4">
-              <div className="flex justify-between items-center text-sm font-bold text-white mb-2">
-                <span className="flex items-center gap-1.5"><TeamFlag flag={teamA.f} className="w-5 h-3.5" /> {teamA.n}</span>
-                <span className="font-mono text-xl text-emerald-400">{penaltyState.scores[0]} – {penaltyState.scores[1]}</span>
-                <span className="flex items-center gap-1.5">{teamB.n} <TeamFlag flag={teamB.f} className="w-5 h-3.5" /></span>
+        {/* "🎯 Frikik & Hedef" 10-Shot Final Summary Modal */}
+        {isFreeKickMode && freeKickSummaryOpen && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/85 z-50 p-4 overflow-y-auto touch-pan-y">
+            <div className="w-full max-w-md bg-zinc-900 border-2 border-amber-400 rounded-3xl p-6 text-white shadow-2xl text-center">
+              <div className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full mb-2 bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                🎯 FRİKİK & HEDEF ANTRENMANI TAMAMLANDI
               </div>
-              <div className="flex justify-between text-xs text-stone-400">
-                <div>
-                  {penaltyState.history[0].map((h, i) => (
-                    <span key={i} className="mr-1">{h ? '🟢' : '🔴'}</span>
-                  ))}
+              <h2 className="text-2xl font-black tracking-tight text-white mb-1">
+                10 ATIŞ SONUCU
+              </h2>
+              {freeKickNewRecord && (
+                <div className="inline-block bg-gradient-to-r from-amber-400 to-rose-500 text-zinc-950 font-black text-xs px-3 py-1 rounded-full mb-3 shadow-lg animate-bounce">
+                  🏆 YENİ REKOR PUAN!
                 </div>
-                <div>
-                  {penaltyState.history[1].map((h, i) => (
-                    <span key={i} className="ml-1">{h ? '🟢' : '🔴'}</span>
-                  ))}
+              )}
+
+              <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 my-3 space-y-2.5">
+                <div className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                  TOPLAM PUAN
                 </div>
+                <div className="text-4xl font-black text-amber-400 font-mono">
+                  {freeKickScore}
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-zinc-800 text-xs">
+                  <div className="bg-zinc-900/90 p-2 rounded-xl border border-zinc-800">
+                    <div className="text-[10px] text-zinc-400 font-bold">GOL İSABETİ</div>
+                    <div className="text-sm font-black text-emerald-400 mt-0.5">
+                      {freeKickGoals} / 10 (%{Math.round((freeKickGoals / 10) * 100)})
+                    </div>
+                  </div>
+                  <div className="bg-zinc-900/90 p-2 rounded-xl border border-zinc-800">
+                    <div className="text-[10px] text-zinc-400 font-bold">90&apos;A HEDEF</div>
+                    <div className="text-sm font-black text-sky-400 mt-0.5">
+                      {freeKickTargetHits} Kez
+                    </div>
+                  </div>
+                  <div className="bg-zinc-900/90 p-2 rounded-xl border border-zinc-800">
+                    <div className="text-[10px] text-zinc-400 font-bold">EN İYİ REKOR</div>
+                    <div className="text-sm font-black text-amber-300 mt-0.5">
+                      {freeKickHighScore}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 mt-4">
+                <button
+                  type="button"
+                  onClick={handleRestartMatch}
+                  className="py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 font-black text-xs tracking-wider uppercase shadow-lg cursor-pointer transition-all"
+                >
+                  🔄 Tekrar Dene
+                </button>
+                <button
+                  type="button"
+                  onClick={onForfeit}
+                  className="py-3 px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-white font-black text-xs tracking-wider uppercase border border-zinc-700 cursor-pointer transition-all"
+                >
+                  🏠 Ana Menü
+                </button>
               </div>
             </div>
-
-            <div className="text-sm font-semibold text-amber-300 mb-4">
-              {penaltyState.message}
-            </div>
-
-            {penaltyState.isFinished ? (
-              <button
-                onClick={() => {
-                  haptics.vibrateMatchEnd();
-                  onMatchFinish({
-                    scoreA: gameStateRef.current.score[0],
-                    scoreB: gameStateRef.current.score[1],
-                    penalties: penaltyState.scores,
-                  });
-                }}
-                className="min-h-[44px] px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black text-white text-base shadow-lg"
-              >
-                Maçı Tamamla
-              </button>
-            ) : penaltyState.isUserTurn || isTwoPlayer ? (
-              <div>
-                <p className="text-xs text-stone-400 mb-2">
-                  {isTwoPlayer
-                    ? `${penaltyState.isUserTurn ? teamA.n : teamB.n} Vuruş Yapacağı Köşeyi Seçsin:`
-                    : 'Vuruş Yapacağın Köşeyi Seç:'}
-                </p>
-                <div className="grid grid-cols-3 gap-2 w-72">
-                  {['Sol Üst', 'Orta Üst', 'Sağ Üst', 'Sol Alt', 'Orta Alt', 'Sağ Alt'].map((zone, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => handlePenaltyShot(idx)}
-                      className="min-h-[44px] py-3 px-1 text-xs font-bold rounded-xl bg-stone-800 hover:bg-emerald-600 text-stone-200 hover:text-white border border-stone-700 transition-colors"
-                    >
-                      {zone}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div>
-                <p className="text-xs text-stone-400 mb-2">Rakip Vuruyor! Kalecin Hangi Yöne Atlasın?</p>
-                <div className="grid grid-cols-3 gap-2 w-72">
-                  {['Sol Köşe', 'Merkez', 'Sağ Köşe'].map((zone, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => handlePenaltyShot(idx)}
-                      className="min-h-[44px] py-4 px-2 text-xs font-bold rounded-xl bg-stone-800 hover:bg-amber-600 text-stone-200 hover:text-white border border-stone-700 transition-colors"
-                    >
-                      {zone}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         )}
-      </main>
 
-      {/* Play Store Bottom Dock: Status & 7 Player Selection Buttons */}
-      <footer className="w-full max-w-xl px-3 py-2 z-20 bg-stone-950/95 border-t border-stone-800/90 shadow-2xl flex items-center justify-between gap-2 text-xs text-stone-300 backdrop-blur-md">
-        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
-          <span className="font-semibold text-stone-200 truncate text-[11px] sm:text-xs">
-            {statusMessage}
-          </span>
-        </div>
+        {/* First-Match Interactive Tutorial & Ring Colors Guide Modal */}
+        {showTutorialModal && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-md z-50 p-4 overflow-y-auto touch-pan-y">
+            <div className="w-full max-w-md max-h-[90vh] overflow-y-auto touch-pan-y scrollable-view bg-zinc-900 border-2 border-amber-400 rounded-2xl p-5 text-white shadow-2xl">
+              <div className="text-[10px] font-black uppercase tracking-widest text-amber-400 mb-1">
+                İLK MAÇ ÖĞRETİCİSİ & REHBER
+              </div>
+              <h3 className="text-lg font-black mb-3">NASIL OYNANIR & HALKA RENKLERİ</h3>
 
-        {/* 7 Player Selection Buttons (1, 2, 3, 4, 5, 10, 7) */}
-        <div className="flex items-center gap-1 shrink-0">
-          {ROLES.map((role) => {
-            const isSelected = selectedPlayerIndex === role.id - 1;
-            const isPassReceiver =
-              turnMode === 'PASS_RECEIVER_ONLY' &&
-              passReceiverPlayerIndex !== null &&
-              role.id - 1 === passReceiverPlayerIndex;
+              <div className="space-y-2.5 text-xs text-zinc-200 mb-4">
+                <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 space-y-1.5">
+                  <div className="font-black text-amber-300 mb-1">🎨 Oyuncu Halka Renkleri</div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] shrink-0" />
+                    <span>
+                      <strong>Sarı Parlayan Halka:</strong> Şu an seçili olan oyuncunuz.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-full bg-emerald-400 shrink-0" />
+                    <span>
+                      <strong>Yeşil Halka:</strong> Pas atabileceğiniz uygun takım arkadaşınız
+                      (isabetli pasta ekstra hamle hakkı kazanırsınız!).
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-full bg-sky-400 shrink-0" />
+                    <span>
+                      <strong>Mavi Halka:</strong> Sizin takımınızın oyuncuları.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-full bg-red-500 shrink-0" />
+                    <span>
+                      <strong>Kırmızı / Turuncu Halka:</strong> Rakip takım ve pres yapan oyuncular.
+                    </span>
+                  </div>
+                </div>
 
-            return (
+                <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 space-y-1">
+                  <div>
+                    🎯 <strong>Şut & Pas:</strong> Sahadaki oyuncunuza dokunun veya alt çubuktan
+                    seçin; parmağınızı geriye çekip bırakarak vurun.
+                  </div>
+                  <div>
+                    🧤 <strong>Özgür Kaleci & Ceza Sahası Kuralı:</strong> Kaleciniz özel gücü
+                    olmadan diğer tüm oyuncular gibi hareket eder, pas alıp verebilir ve hem ceza
+                    sahası içinde hem dışında kalabilir. Diğer oyuncular ise ceza sahasına
+                    girerlerse hamle sonunda eski yerlerine dönerler.
+                  </div>
+                  <div>
+                    ⚡ <strong>Özel Yetenekler:</strong> Maçta 1 kez <em>Süper Şut</em> (Forvet) ve{' '}
+                    <em>Falsolu Pas</em> (On Numara) kullanabilirsiniz.
+                  </div>
+                  <div>
+                    🔄 <strong>Kondisyon & Değişiklik:</strong> Oyuncuların üstündeki kondisyon
+                    çubuğu azaldığında <em>Değiştir</em> butonuyla yedekleri oyuna alın.
+                  </div>
+                </div>
+              </div>
+
               <button
-                key={role.id}
-                onClick={() => {
-                  const targetIdx = role.id - 1;
-                  const g = gameStateRef.current;
-                  const isHumanTurn = g.turn === 0 || (isTwoPlayer && g.turn === 1);
-                  if (g.phase !== 'aim' || !isHumanTurn) return;
-
-                  if (!isPlayerSelectable(targetIdx, g.turnMode, g.passReceiverPlayerIndex, g.disks, g.turn)) {
-                    const recNo = ROLES[g.passReceiverPlayerIndex ?? 0]?.number ?? (g.passReceiverPlayerIndex ?? 0) + 1;
-                    triggerToast(`Sıra pası alan oyuncuda (#${recNo})`, 'alert');
-                    setStatusMessage(`⚠️ Sıra yalnızca pası alan oyuncuda (#${recNo})!`);
-                    sound.playKick(0.2);
-                    return;
-                  }
-
-                  g.selectedPlayer = targetIdx;
-                  setSelectedPlayerIndex(targetIdx);
-                  sound.playSelection();
-                }}
-                className={`relative min-w-[40px] sm:min-w-[44px] min-h-[44px] rounded-xl transition-all flex flex-col items-center justify-center leading-none border ${
-                  isPassReceiver
-                    ? isSelected
-                      ? 'bg-emerald-500 text-stone-950 border-emerald-300 ring-2 ring-emerald-300/70 scale-105 shadow-lg shadow-emerald-500/40'
-                      : 'bg-emerald-950/90 text-emerald-300 border-emerald-500 ring-2 ring-emerald-500/60 hover:bg-emerald-900 animate-pulse'
-                    : isSelected
-                    ? 'bg-gradient-to-b from-amber-300 to-amber-500 text-stone-950 border-amber-200 scale-105 shadow-lg shadow-amber-500/40'
-                    : 'bg-stone-900 text-stone-200 border-stone-800 hover:bg-stone-800 hover:border-stone-700'
-                }`}
-                title={`${role.number} - ${role.name}${isPassReceiver ? ' (Pası Alan Oyuncu)' : ''}`}
+                onClick={dismissTutorial}
+                className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black rounded-xl text-sm shadow-lg transition-all cursor-pointer"
               >
-                <span className="text-xs font-black">{role.number}</span>
+                ANLADIM, MAÇA BAŞLA ⚽
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Modular Substitution Modal (Supports both Team 0 and Team 1 in 2P mode) */}
+        <SubstitutionModal
+          isOpen={showSubModal}
+          onClose={() => setShowSubModal(false)}
+          activeTeam={activeTeamObj}
+          activeSlots={activeSlots}
+          subsRemaining={activeSubsRemaining}
+          usedSubIds={activeUsedSubIds}
+          subOutSlotIdx={subOutSlotIdx}
+          onSelectSubOutSlot={setSubOutSlotIdx}
+          benchSubOptions={benchSubOptions}
+          onSubstitute={handleSubstitute}
+        />
+
+        {/* In-Match Tactics Modal */}
+        {showTacticsModal && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black/75 backdrop-blur-sm z-40 p-4 overflow-y-auto touch-pan-y">
+            <div className="w-full max-w-md max-h-[90vh] overflow-y-auto touch-pan-y scrollable-view bg-zinc-900 border-2 border-zinc-700 rounded-2xl p-4 text-white shadow-2xl">
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-sm font-black uppercase tracking-wider text-amber-400">
+                  DİZİLİŞ & TAKTİK ({activeTeamObj.n} • {teamSize} OYUNCU)
+                </h3>
+                <button
+                  onClick={() => setShowTacticsModal(false)}
+                  className="text-xs font-bold text-zinc-400 hover:text-white px-2 py-1 bg-zinc-800 rounded cursor-pointer"
+                >
+                  Kapat
+                </button>
+              </div>
+              {!showHalftimeModal && (
+                <div className="text-[11px] text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-lg px-2.5 py-1.5 mb-3">
+                  ℹ️ Maç ortasında seçilen yeni diziliş, adil oyun için bir sonraki santra veya devre arasında uygulanır.
+                </div>
+              )}
+              <div className="space-y-2">
+                {teamFormations.map((f, idx) => {
+                  const active = f.id === activeDisplayedFormation.id;
+                  const queued = activePendingFormation?.id === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={() => handleFormationSelect(idx)}
+                      className={`w-full text-left p-3 rounded-xl border transition-all flex items-center justify-between cursor-pointer ${
+                        queued
+                          ? 'bg-amber-500/20 border-amber-400 text-white'
+                          : active
+                          ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                          : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div>
+                        <div className="text-xs font-black">
+                          {f.icon} {f.shortLabel}
+                        </div>
+                        <div className="text-[11px] text-zinc-400">{f.description}</div>
+                      </div>
+                      {queued ? (
+                        <span className="text-[10px] bg-amber-400 text-zinc-950 font-black px-2 py-0.5 rounded">
+                          SIRADAKİ SANTRA
+                        </span>
+                      ) : active ? (
+                        <span className="text-[10px] bg-emerald-400 text-zinc-950 font-black px-2 py-0.5 rounded">
+                          AKTİF
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Pause Modal */}
+      {isPaused && (
+        <PauseModal
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          onResume={() => setIsPaused(false)}
+          onRestart={handleRestartMatch}
+          onQuitToMenu={onForfeit}
+          onChangeFormation={() => {
+            setIsPaused(false);
+            setShowTacticsModal(true);
+          }}
+          onOpenTutorial={() => {
+            setIsPaused(false);
+            setShowTutorialModal(true);
+          }}
+          onOpenSubstitutions={() => {
+            setIsPaused(false);
+            setShowSubModal(true);
+          }}
+          subsRemaining={activeSubsRemaining}
+          teamName={myTeam.n}
+          oppName={oppTeam.n}
+          score={score}
+        />
+      )}
+
+      {/* Bottom Player Selection & Active Abilities Dock */}
+      <div className="w-full bg-zinc-900/95 border-t border-zinc-800 px-2 py-1.5 z-10 shrink-0">
+        <div className="max-w-3xl mx-auto flex flex-col gap-1.5">
+          {/* Row 1: Selected Player Attributes + Active Abilities (C.9) + Quick Actions (Fixed h-8 height, no wrap) */}
+          <div className="flex items-center justify-between gap-1 px-0.5 h-8 min-h-[32px] max-h-[32px] overflow-hidden flex-nowrap">
+            <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
+              {isTwoPlayer && (
+                <span className="inline-flex items-center text-[9px] font-black px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                  <TeamFlag flag={activeTeamObj.f} className="w-3.5 h-2.5" />
+                </span>
+              )}
+              <span className="text-[10px] sm:text-xs font-black text-amber-400 truncate">
+                {selectedSlot?.number} {selectedSlot?.name}
+              </span>
+              <div className="hidden sm:flex items-center gap-1 text-[9px] sm:text-[10px] font-bold text-zinc-300 bg-zinc-950 px-1.5 py-0.5 rounded-md border border-zinc-800 shrink-0">
+                <span>HIZ {selectedStats.speed}</span>
+                <span className="text-zinc-600">·</span>
+                <span>ŞUT {selectedStats.shoot}</span>
+                <span className="text-zinc-600">·</span>
                 <span
-                  className={`text-[8px] font-extrabold tracking-tight mt-0.5 ${
-                    isSelected || isPassReceiver ? 'text-stone-900' : 'text-stone-400'
+                  className={
+                    (selectedSlot?.stamina ?? 100) >= 70
+                      ? 'text-emerald-400'
+                      : (selectedSlot?.stamina ?? 100) >= 40
+                      ? 'text-amber-400'
+                      : 'text-red-400'
+                  }
+                >
+                  ⚡%{Math.round(selectedSlot?.stamina ?? 100)}
+                </span>
+              </div>
+            </div>
+
+            {/* C.9: 2 Once-Per-Match Active Ability Buttons (Süper Şut & Falsolu Pas) + En Yakın + Değiştir */}
+            <div className="flex items-center gap-1 shrink-0 flex-nowrap">
+              {(
+                [
+                  {
+                    id: 'super_shot' as ActiveAbilityId,
+                    icon: '🚀',
+                    shortText: STRINGS.abilities.superShotName,
+                    active: armedAbility === 'super_shot',
+                  },
+                  {
+                    id: 'curved_pass' as ActiveAbilityId,
+                    icon: '🌀',
+                    shortText: STRINGS.abilities.curvedPassName,
+                    active: armedAbility === 'curved_pass',
+                  },
+                ] as const
+              ).map((ab) => {
+                const isUsed = usedAbilities[activeHumanTeam][ab.id] && !ab.active;
+                return (
+                  <button
+                    key={ab.id}
+                    disabled={!isHumanTurnNow || isUsed}
+                    onClick={() => handleActivateAbility(ab.id)}
+                    className={`h-7 px-1.5 rounded-lg text-[10px] font-black border flex items-center gap-0.5 transition-all cursor-pointer shrink-0 ${
+                      ab.active
+                        ? 'bg-amber-400 text-zinc-950 border-white shadow-[0_0_10px_rgba(251,191,36,0.7)]'
+                        : isUsed
+                        ? 'bg-zinc-900 text-zinc-600 border-zinc-800 opacity-45 cursor-not-allowed'
+                        : 'bg-purple-500/15 hover:bg-purple-500/25 border-purple-500/40 text-purple-200'
+                    }`}
+                    title="Maçta 1 kez kullanılabilir özel yetenek"
+                  >
+                    <span>{ab.icon}</span>
+                    <span className="truncate max-w-[54px] sm:max-w-none">{ab.shortText}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                onClick={selectClosestPlayer}
+                disabled={!isHumanTurnNow}
+                className="h-7 px-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-40 border border-sky-500/40 text-sky-300 text-[10px] font-black flex items-center gap-0.5 cursor-pointer transition-all shrink-0"
+                title="Topa En Yakın Oyuncuyu Otomatik Seç"
+              >
+                <Target className="w-3 h-3 shrink-0" />
+                <span>Yakın</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  if (selectedPlayerIdx > 0) {
+                    setSubOutSlotIdx(selectedPlayerIdx);
+                  }
+                  setShowSubModal(true);
+                }}
+                disabled={!isHumanTurnNow}
+                className={`h-7 px-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-[10px] font-black flex items-center gap-0.5 cursor-pointer transition-all shrink-0 ${
+                  !isHumanTurnNow ? 'invisible pointer-events-none' : ''
+                }`}
+                title="Oyuncu Değişikliği Yap"
+              >
+                <Users className="w-3 h-3 shrink-0" />
+                <span>Yedek({activeSubsRemaining})</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Dynamic N Player Buttons (5, 6, 7, or 8 players per team, min-h-[46px]; all players including Goalkeeper idx 0 are selectable) */}
+          <div
+            className="grid gap-1 w-full"
+            style={{ gridTemplateColumns: `repeat(${activeSlots.length}, minmax(0, 1fr))` }}
+          >
+            {activeSlots.map((slot, idx) => {
+              const isSelected = isHumanTurnNow && selectedPlayerIdx === idx;
+              const stam = Math.round(slot.stamina);
+              const stamColor =
+                stam >= 70 ? 'bg-emerald-400' : stam >= 40 ? 'bg-amber-400' : 'bg-red-500';
+              return (
+                <button
+                  key={idx}
+                  disabled={!isHumanTurnNow}
+                  onClick={() => handleSelectRoleButton(idx)}
+                  title={`${slot.number} ${slot.name} (${slot.roleTitle})`}
+                  className={`min-h-[46px] rounded-xl font-black transition-all flex flex-col items-center justify-center border relative overflow-hidden ${
+                    isSelected
+                      ? 'bg-amber-400 text-zinc-950 border-white shadow-[0_0_12px_rgba(251,191,36,0.75)] scale-[1.03] cursor-pointer'
+                      : isHumanTurnNow
+                      ? 'bg-zinc-800/95 text-zinc-100 border-zinc-700 hover:bg-zinc-700 cursor-pointer'
+                      : 'bg-zinc-900 text-zinc-600 border-zinc-800 opacity-50 cursor-not-allowed'
                   }`}
                 >
-                  {role.shortName}
-                </span>
-                {isPassReceiver && (
-                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-1 ring-black" />
-                )}
-              </button>
-            );
-          })}
+                  <span className="text-xs sm:text-sm leading-none font-black">{slot.number}</span>
+                  <span className="text-[10px] leading-tight font-extrabold opacity-90 mt-0.5">
+                    {slot.shortName}
+                  </span>
+                  <div className="w-4/5 h-1 bg-black/40 rounded-full mt-1 overflow-hidden">
+                    <div
+                      className={`h-full ${isSelected ? 'bg-zinc-950' : stamColor}`}
+                      style={{ width: `${stam}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </footer>
-
-      {/* Tactics Modal */}
-      <TacticsModal
-        isOpen={showTacticsModal}
-        onClose={() => setShowTacticsModal(false)}
-        activeRoleId={activeRole.id}
-      />
+      </div>
     </div>
   );
 };

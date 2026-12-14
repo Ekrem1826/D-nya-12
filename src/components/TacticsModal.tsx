@@ -49,10 +49,10 @@ export const TacticsModal: React.FC<TacticsModalProps> = ({ isOpen, onClose, act
         <div className="flex items-center justify-between px-6 py-4 border-b border-stone-800 bg-stone-950/80">
           <div>
             <h2 id="tactics-title" className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
-              ⚽ 8 Oyuncu & Pas / Mevki Özellikleri
+              ⚽ 5v5 - 8v8 Dinamik Kadro & Mevki Özellikleri
             </h2>
             <p className="text-xs text-stone-400 mt-0.5">
-              Her mevkinin kendine özgü boyut, kütle ve yetenekleri bulunur. Yakın mesafeli paslarla hücuma devam edebilirsiniz!
+              Her mevkinin kendine özgü boyut, kütle ve yetenekleri bulunur. Libero kaleci ve paslarla hücuma devam edebilirsiniz!
             </p>
           </div>
           <button
@@ -64,7 +64,7 @@ export const TacticsModal: React.FC<TacticsModalProps> = ({ isOpen, onClose, act
           </button>
         </div>
 
-        {/* List of 7 roles */}
+        {/* Dynamic list of roles (5v5 to 8v8) */}
         <div className="overflow-y-auto p-4 sm:p-6 space-y-3.5 scrollable-view">
           {ROLES.map((role: PlayerRole) => {
             const isSelected = activeRoleId === role.id;
@@ -86,7 +86,7 @@ export const TacticsModal: React.FC<TacticsModalProps> = ({ isOpen, onClose, act
                       <div className="flex items-center gap-2">
                         {getRoleIcon(role.id)}
                         <h3 className="font-bold text-base text-white">
-                          #{role.number} — {role.name}
+                          {role.number} — {role.name}
                         </h3>
                         <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-stone-700/60 text-stone-300">
                           {role.shortName}

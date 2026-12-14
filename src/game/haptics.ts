@@ -21,6 +21,9 @@ export const haptics = {
   vibrateGoal(): void {
     triggerVibration([110, 50, 160]);
   },
+  vibrateSave(): void {
+    triggerVibration([60, 35, 65]);
+  },
   vibrateMatchEnd(): void {
     triggerVibration([140, 70, 140]);
   },
@@ -28,3 +31,4 @@ export const haptics = {
     triggerVibration(25);
   },
 };
+

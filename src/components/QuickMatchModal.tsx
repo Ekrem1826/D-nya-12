@@ -4,27 +4,53 @@
  */
 
 import React, { useState } from 'react';
-import { TEAMS_DATA, FORMATIONS } from '../game/constants.ts';
+import { TEAMS_DATA, getFormationsForTeamSize } from '../game/constants.ts';
+import {
+  CameraViewMode,
+  MatchDurationMinutesOption,
+  MATCH_DURATION_MINUTES_OPTIONS,
+  TeamSizeOption,
+} from '../game/settings.ts';
 import { TeamFlag } from './TeamFlag.tsx';
 import { STRINGS } from '../strings.ts';
-import { X, Play, Shuffle, ArrowLeftRight, Users, Zap } from 'lucide-react';
+import { X, Play, Shuffle, ArrowLeftRight, Users, Zap, Camera, Clock } from 'lucide-react';
 
 interface QuickMatchModalProps {
   isOpen: boolean;
   mode: 'quick' | 'twoPlayer';
+  initialTeamSize?: TeamSizeOption;
+  initialCameraMode?: CameraViewMode;
+  initialMatchDurationMinutes?: MatchDurationMinutesOption;
   onClose: () => void;
-  onStartMatch: (homeTeamId: number, awayTeamId: number, isTwoPlayer: boolean) => void;
+  onStartMatch: (
+    homeTeamId: number,
+    awayTeamId: number,
+    isTwoPlayer: boolean,
+    teamSize?: TeamSizeOption,
+    cameraMode?: CameraViewMode,
+    matchDurationMinutes?: MatchDurationMinutesOption
+  ) => void;
 }
 
 export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
   isOpen,
   mode,
+  initialTeamSize = 8,
+  initialCameraMode = 'broadcast',
+  initialMatchDurationMinutes = 3,
   onClose,
   onStartMatch,
 }) => {
   const [homeTeamId, setHomeTeamId] = useState<number>(16); // Türkiye
   const [awayTeamId, setAwayTeamId] = useState<number>(3); // Brezilya
   const [activeSlot, setActiveSlot] = useState<'home' | 'away'>('home');
+  const [teamSize, setTeamSize] = useState<TeamSizeOption>(initialTeamSize);
+  const [matchDurationMinutes, setMatchDurationMinutes] = useState<MatchDurationMinutesOption>(
+    initialMatchDurationMinutes
+  );
+  const [twoPlayerCamera, setTwoPlayerCamera] = useState<'fixed' | 'turntable'>(
+    initialCameraMode === 'turntable' ? 'turntable' : 'fixed'
+  );
 
   if (!isOpen) return null;
 
@@ -36,10 +62,11 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
     return Math.max(1, Math.min(5, Math.round((rating - 62) / 7)));
   };
 
+  const sizeFormations = getFormationsForTeamSize(teamSize);
   const homeForm =
-    FORMATIONS.find((f) => f.id === homeTeam.preferredFormationId) || FORMATIONS[0];
+    sizeFormations.find((f) => f.id === homeTeam.preferredFormationId) || sizeFormations[0];
   const awayForm =
-    FORMATIONS.find((f) => f.id === awayTeam.preferredFormationId) || FORMATIONS[0];
+    sizeFormations.find((f) => f.id === awayTeam.preferredFormationId) || sizeFormations[0];
 
   const handleRandomize = () => {
     const first = Math.floor(Math.random() * TEAMS_DATA.length);
@@ -61,11 +88,11 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="quick-match-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 select-none"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 select-none touch-pan-y"
     >
       <div className="w-full max-w-xl max-h-[92vh] bg-stone-900 border-2 border-stone-700 rounded-3xl p-4 sm:p-5 shadow-2xl text-stone-100 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 mb-3 border-b border-stone-800 shrink-0">
+        <div className="flex items-center justify-between pb-3 mb-2.5 border-b border-stone-800 shrink-0">
           <div className="flex items-center gap-3">
             <div
               className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
@@ -89,20 +116,20 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label={STRINGS.settings.close}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Selected Teams Matchup Banner */}
-        <div className="bg-stone-950/90 p-3 rounded-2xl border border-stone-800 mb-3 shrink-0">
+        <div className="bg-stone-950/90 p-3 rounded-2xl border border-stone-800 mb-2.5 shrink-0">
           <div className="grid grid-cols-2 gap-2.5">
             {/* Slot 1: Home / Player 1 */}
             <button
               type="button"
               onClick={() => setActiveSlot('home')}
-              className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] ${
+              className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] cursor-pointer ${
                 activeSlot === 'home'
                   ? 'bg-emerald-950/60 border-emerald-500 ring-2 ring-emerald-500/40'
                   : 'bg-stone-900/90 border-stone-800 hover:border-stone-700'
@@ -124,7 +151,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveSlot('away')}
-              className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] ${
+              className={`p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-h-[58px] cursor-pointer ${
                 activeSlot === 'away'
                   ? 'bg-amber-950/60 border-amber-500 ring-2 ring-amber-500/40'
                   : 'bg-stone-900/90 border-stone-800 hover:border-stone-700'
@@ -143,11 +170,11 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 mt-2.5">
+          <div className="flex items-center justify-between gap-2 mt-2">
             <button
               type="button"
               onClick={handleSwap}
-              className="flex-1 min-h-[44px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors"
+              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-400" />
               {STRINGS.modes.swapTeams}
@@ -155,20 +182,102 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
             <button
               type="button"
               onClick={handleRandomize}
-              className="flex-1 min-h-[44px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors"
+              className="flex-1 min-h-[40px] py-1.5 px-3 rounded-xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-xs font-bold text-stone-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <Shuffle className="w-3.5 h-3.5 text-amber-400" />
               {STRINGS.modes.randomTeams}
             </button>
           </div>
+
+          {/* Pre-Match Squad Size (5v5..8v8), Match Duration (3, 5, 7, 10 dk) & 2P Camera Behavior Selector */}
+          <div className="mt-2.5 pt-2.5 border-t border-stone-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+                <Users className="w-3 h-3 text-emerald-400" />
+                <span>Saha Kadro Boyutu</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {([5, 6, 7, 8] as TeamSizeOption[]).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setTeamSize(sz)}
+                    className={`py-1.5 rounded-lg text-xs font-black border transition-all cursor-pointer ${
+                      teamSize === sz
+                        ? 'bg-emerald-500 text-stone-950 border-emerald-300'
+                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                    }`}
+                  >
+                    {sz}v{sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+                <Clock className="w-3 h-3 text-amber-400" />
+                <span>Maç Süresi</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => setMatchDurationMinutes(mins)}
+                    className={`py-1.5 rounded-lg text-xs font-black border transition-all cursor-pointer ${
+                      matchDurationMinutes === mins
+                        ? 'bg-amber-400 text-stone-950 border-amber-200'
+                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                    }`}
+                  >
+                    {mins} dk
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {isTwoPlayer && (
+              <div className="sm:col-span-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1 flex items-center gap-1">
+                  <Camera className="w-3 h-3 text-cyan-400" />
+                  <span>Kamera Davranışı</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setTwoPlayerCamera('fixed')}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-black border transition-all cursor-pointer ${
+                      twoPlayerCamera === 'fixed'
+                        ? 'bg-cyan-400 text-stone-950 border-cyan-200'
+                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                    }`}
+                  >
+                    Sabit Açı
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTwoPlayerCamera('turntable')}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-black border transition-all cursor-pointer ${
+                      twoPlayerCamera === 'turntable'
+                        ? 'bg-cyan-400 text-stone-950 border-cyan-200'
+                        : 'bg-stone-900 text-stone-300 border-stone-800 hover:border-stone-700'
+                    }`}
+                  >
+                    180° Tur Dönüşü
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Team Picker Grid */}
-        <div className="text-xs font-bold text-stone-400 mb-2 px-1 shrink-0">
+        <div className="text-xs font-bold text-stone-400 mb-1.5 px-1 shrink-0">
           {activeSlot === 'home' ? STRINGS.modes.selectHomeTeam : STRINGS.modes.selectAwayTeam} Seçin:
         </div>
 
-        <div className="flex-1 overflow-y-auto scrollable-view grid grid-cols-2 sm:grid-cols-4 gap-2 pr-1 mb-4">
+        <div className="flex-1 overflow-y-auto scrollable-view touch-pan-y grid grid-cols-2 sm:grid-cols-4 gap-2 pr-1 mb-3">
           {TEAMS_DATA.map((t) => {
             const isSelected =
               (activeSlot === 'home' && t.id === homeTeamId) ||
@@ -187,7 +296,7 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     setAwayTeamId(t.id);
                   }
                 }}
-                className={`min-h-[50px] p-2 rounded-xl border text-left transition-all flex items-center gap-2 ${
+                className={`min-h-[50px] p-2 rounded-xl border text-left transition-all flex items-center gap-2 cursor-pointer ${
                   isSelected
                     ? 'bg-emerald-950/70 border-emerald-500 font-bold'
                     : 'bg-stone-950/70 border-stone-800 hover:border-stone-600'
@@ -208,8 +317,21 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
         {/* Start CTA */}
         <button
           type="button"
-          onClick={() => onStartMatch(homeTeamId, awayTeamId, isTwoPlayer)}
-          className="w-full min-h-[48px] py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 font-black text-base text-white shadow-lg shadow-emerald-950/60 transition-all flex items-center justify-center gap-2 shrink-0"
+          onClick={() =>
+            onStartMatch(
+              homeTeamId,
+              awayTeamId,
+              isTwoPlayer,
+              teamSize,
+              isTwoPlayer
+                ? twoPlayerCamera === 'turntable'
+                  ? 'turntable'
+                  : 'broadcast'
+                : undefined,
+              matchDurationMinutes
+            )
+          }
+          className="w-full min-h-[48px] py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 font-black text-base text-white shadow-lg shadow-emerald-950/60 transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer"
         >
           <Play className="w-5 h-5 fill-current" />
           {STRINGS.modes.startMatchBtn}

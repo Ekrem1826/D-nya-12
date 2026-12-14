@@ -3,243 +3,354 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
-import { GameSettings, loadSettings, saveSettings, subscribeSettings } from '../game/settings.ts';
-import { sound } from '../game/sound.ts';
-import { haptics } from '../game/haptics.ts';
-import { STRINGS } from '../strings.ts';
-import { X, Volume2, VolumeX, Smartphone, Settings, Share2, Crosshair } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Volume2,
+  VolumeX,
+  Music,
+  Shield,
+  Sparkles,
+  X,
+  Crosshair,
+  Sun,
+  Sunset,
+  Moon,
+  Video,
+  Monitor,
+} from 'lucide-react';
+import {
+  GameSettings,
+  StadiumTimeOfDay,
+  CameraViewMode,
+  GraphicsQuality,
+  loadSettings,
+  saveSettings,
+  subscribeSettings,
+} from '../game/settings';
+import { DIFFICULTY_NAMES } from '../game/constants';
+import { playSelect } from '../game/sound';
 
 interface SettingsModalProps {
-  isOpen: boolean;
+  isOpen?: boolean;
+  settings?: GameSettings;
+  onUpdate?: (newSettings: GameSettings) => void;
   onClose: () => void;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
-  const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
+const STADIUM_TIMES: { id: StadiumTimeOfDay; label: string; icon: React.ReactNode }[] = [
+  { id: 'day', label: 'Gündüz', icon: <Sun className="w-3.5 h-3.5" /> },
+  { id: 'dusk', label: 'Akşam', icon: <Sunset className="w-3.5 h-3.5" /> },
+  { id: 'night', label: 'Gece', icon: <Moon className="w-3.5 h-3.5" /> },
+];
+
+const GRAPHICS_QUALITIES: { id: GraphicsQuality; label: string }[] = [
+  { id: 'low', label: 'Düşük' },
+  { id: 'medium', label: 'Orta' },
+  { id: 'high', label: 'Yüksek' },
+];
+
+const CAMERA_MODES: { id: CameraViewMode; label: string }[] = [
+  { id: 'tactical', label: 'Geniş Saha' },
+  { id: 'broadcast', label: '3D Yayın' },
+  { id: 'follow', label: 'Yakın Takip' },
+  { id: 'action', label: 'Kale Arkası' },
+  { id: 'topdown', label: 'Kuşbakışı 2.5D' },
+  { id: 'turntable', label: 'Karşılıklı 180°' },
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  isOpen = true,
+  settings: propSettings,
+  onUpdate,
+  onClose,
+}) => {
+  const [localSettings, setLocalSettings] = useState<GameSettings>(() =>
+    propSettings || loadSettings()
+  );
 
   useEffect(() => {
-    setSettings(loadSettings());
-    return subscribeSettings((next) => setSettings(next));
-  }, [isOpen]);
+    if (propSettings) {
+      setLocalSettings(propSettings);
+    }
+    return subscribeSettings((next) => {
+      setLocalSettings(next);
+    });
+  }, [propSettings]);
 
   if (!isOpen) return null;
 
-  const toggleSound = () => {
-    const nextSound = !settings.soundEnabled;
-    const updated = saveSettings({ ...settings, soundEnabled: nextSound });
-    setSettings(updated);
-    if (nextSound) {
-      sound.unlockAudio();
-      sound.playSelection();
-    }
-  };
-
-  const toggleVibration = () => {
-    const nextVib = !settings.vibrationEnabled;
-    const updated = saveSettings({ ...settings, vibrationEnabled: nextVib });
-    setSettings(updated);
-    if (nextVib) {
-      haptics.vibrateTap();
-    }
-    sound.playSelection();
-  };
-
-  const togglePass = () => {
-    const nextPass = !settings.passEnabled;
-    const updated = saveSettings({ ...settings, passEnabled: nextPass });
-    setSettings(updated);
-    sound.playSelection();
-  };
-
-  const toggleAimGuide = () => {
-    const nextAim = !settings.aimGuideEnabled;
-    const updated = saveSettings({ ...settings, aimGuideEnabled: nextAim });
-    setSettings(updated);
-    sound.playSelection();
+  const applyChange = (partial: Partial<GameSettings>) => {
+    const updated = saveSettings(partial);
+    setLocalSettings(updated);
+    onUpdate?.(updated);
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="settings-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 select-none"
-    >
-      <div className="w-full max-w-md bg-stone-900 border-2 border-stone-700 rounded-3xl p-5 shadow-2xl text-stone-100">
-        {/* Header */}
-        <div className="flex items-center justify-between pb-3 mb-4 border-b border-stone-800">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-950/80 border border-emerald-700/60 flex items-center justify-center text-emerald-400">
-              <Settings className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 id="settings-modal-title" className="text-lg font-black text-white">
-                {STRINGS.settings.modalTitle}
-              </h2>
-              <p className="text-[11px] text-stone-400">{STRINGS.settings.modalSubtitle}</p>
-            </div>
-          </div>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 animate-fade-in">
+      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-[#161a14] border border-white/15 rounded-3xl p-6 shadow-2xl text-white">
+        <div className="flex items-center justify-between mb-5 pb-3 border-b border-white/10">
+          <h2 className="text-xl font-black tracking-wider uppercase text-amber-400">
+            Oyun ve 3D Stadyum Ayarları
+          </h2>
           <button
-            type="button"
-            onClick={onClose}
-            aria-label={STRINGS.settings.close}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+            onClick={() => {
+              playSelect();
+              onClose();
+            }}
+            className="p-2 rounded-full bg-white/5 hover:bg-white/15 text-white/70 hover:text-white transition"
+            aria-label="Kapat"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Controls */}
-        <div className="space-y-3 mb-5">
-          {/* Pass System Toggle */}
-          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-stone-950/80 border border-stone-800">
-            <div className="flex items-center gap-3 min-w-0 pr-2">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                  settings.passEnabled
-                    ? 'bg-cyan-950/80 border-cyan-700 text-cyan-400'
-                    : 'bg-stone-900 border-stone-800 text-stone-500'
-                }`}
-              >
-                <Share2 className="w-5 h-5" />
+        <div className="space-y-3.5">
+          {/* Graphics Quality */}
+          <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Monitor className="w-5 h-5 text-emerald-400" />
+              <div>
+                <div className="font-bold text-sm">Grafik Kalitesi</div>
+                <div className="text-xs text-white/60">
+                  Çözünürlük, gölge haritası ve tribün animasyon yoğunluğu
+                </div>
               </div>
-              <div className="min-w-0">
-                <span className="text-sm font-bold text-white block">{STRINGS.settings.passTitle}</span>
-                <span className="text-[11px] text-stone-400 block leading-snug">
-                  {STRINGS.settings.passDesc}
-                </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {GRAPHICS_QUALITIES.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    playSelect();
+                    applyChange({ graphicsQuality: item.id });
+                  }}
+                  className={`py-2 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition border ${
+                    (localSettings.graphicsQuality || 'medium') === item.id
+                      ? 'bg-emerald-500 text-black border-emerald-300 shadow-lg shadow-emerald-500/20'
+                      : 'bg-white/5 text-white/70 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {/* Sound Effects Toggle */}
+          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-white/5 border border-white/10">
+            <div className="flex items-center gap-3">
+              {localSettings.soundEnabled ? (
+                <Volume2 className="w-5 h-5 text-emerald-400" />
+              ) : (
+                <VolumeX className="w-5 h-5 text-rose-400" />
+              )}
+              <div>
+                <div className="font-bold text-sm">Ses Efektleri (SFX)</div>
+                <div className="text-xs text-white/60">
+                  Şut, çim yuvarlanma, direk, ağ ve düdük sesleri
+                </div>
               </div>
             </div>
             <button
-              type="button"
-              role="switch"
-              aria-checked={settings.passEnabled}
-              aria-label={STRINGS.settings.passTitle}
-              onClick={togglePass}
-              className={`min-w-[78px] min-h-[44px] px-3.5 py-2 rounded-xl font-black text-xs transition-all shrink-0 border ${
-                settings.passEnabled
-                  ? 'bg-cyan-600 hover:bg-cyan-500 text-white border-cyan-500 shadow-md shadow-cyan-950/60'
-                  : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border-stone-700'
+              onClick={() => {
+                const nextVal = !localSettings.soundEnabled;
+                applyChange({ soundEnabled: nextVal });
+                if (nextVal) playSelect();
+              }}
+              className={`px-4 py-1.5 rounded-xl font-bold text-xs transition ${
+                localSettings.soundEnabled
+                  ? 'bg-emerald-500 text-black shadow-lg shadow-emerald-500/20'
+                  : 'bg-white/10 text-white/60'
               }`}
             >
-              {settings.passEnabled ? STRINGS.settings.on : STRINGS.settings.off}
+              {localSettings.soundEnabled ? 'AÇIK' : 'KAPALI'}
             </button>
           </div>
 
-          {/* Aim Guide (Ball Direction) Toggle */}
-          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-stone-950/80 border border-stone-800">
-            <div className="flex items-center gap-3 min-w-0 pr-2">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                  settings.aimGuideEnabled
-                    ? 'bg-violet-950/80 border-violet-700 text-violet-400'
-                    : 'bg-stone-900 border-stone-800 text-stone-500'
+          {/* Music & Crowd Ambience Toggle */}
+          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-white/5 border border-white/10">
+            <div className="flex items-center gap-3">
+              <Music
+                className={`w-5 h-5 ${
+                  localSettings.musicEnabled ? 'text-amber-400' : 'text-white/40'
                 }`}
-              >
-                <Crosshair className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <span className="text-sm font-bold text-white block">{STRINGS.settings.aimGuideTitle}</span>
-                <span className="text-[11px] text-stone-400 block leading-snug">
-                  {STRINGS.settings.aimGuideDesc}
-                </span>
+              />
+              <div>
+                <div className="font-bold text-sm">Müzik & Stadyum Atmosferi</div>
+                <div className="text-xs text-white/60">
+                  Taraftar tezahüratları ve gol müziği
+                </div>
               </div>
             </div>
             <button
-              type="button"
-              role="switch"
-              aria-checked={settings.aimGuideEnabled}
-              aria-label={STRINGS.settings.aimGuideTitle}
-              onClick={toggleAimGuide}
-              className={`min-w-[78px] min-h-[44px] px-3.5 py-2 rounded-xl font-black text-xs transition-all shrink-0 border ${
-                settings.aimGuideEnabled
-                  ? 'bg-violet-600 hover:bg-violet-500 text-white border-violet-500 shadow-md shadow-violet-950/60'
-                  : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border-stone-700'
+              onClick={() => {
+                playSelect();
+                applyChange({ musicEnabled: !localSettings.musicEnabled });
+              }}
+              className={`px-4 py-1.5 rounded-xl font-bold text-xs transition ${
+                localSettings.musicEnabled
+                  ? 'bg-amber-400 text-black shadow-lg shadow-amber-400/20'
+                  : 'bg-white/10 text-white/60'
               }`}
             >
-              {settings.aimGuideEnabled ? STRINGS.settings.on : STRINGS.settings.off}
+              {localSettings.musicEnabled ? 'AÇIK' : 'KAPALI'}
             </button>
           </div>
 
-          {/* Sound Toggle */}
-          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-stone-950/80 border border-stone-800">
-            <div className="flex items-center gap-3 min-w-0 pr-2">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                  settings.soundEnabled
-                    ? 'bg-emerald-950/80 border-emerald-700 text-emerald-400'
-                    : 'bg-stone-900 border-stone-800 text-stone-500'
-                }`}
-              >
-                {settings.soundEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+          {/* Stadium Lighting / Time of Day */}
+          <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Sun className="w-5 h-5 text-amber-400" />
+              <div>
+                <div className="font-bold text-sm">3D Stadyum Atmosferi</div>
+                <div className="text-xs text-white/60">
+                  Gündüz güneşi, akşam kızıllığı veya gece projektörleri
+                </div>
               </div>
-              <div className="min-w-0">
-                <span className="text-sm font-bold text-white block">{STRINGS.settings.soundTitle}</span>
-                <span className="text-[11px] text-stone-400 block leading-snug">
-                  {STRINGS.settings.soundDesc}
-                </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {STADIUM_TIMES.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => {
+                    playSelect();
+                    applyChange({ stadiumTime: item.id });
+                  }}
+                  className={`py-2 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition border ${
+                    localSettings.stadiumTime === item.id
+                      ? 'bg-amber-400 text-black border-amber-300 shadow-lg shadow-amber-400/20'
+                      : 'bg-white/5 text-white/70 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  {item.icon}
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 3D Camera Mode */}
+          <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Video className="w-5 h-5 text-sky-400" />
+              <div>
+                <div className="font-bold text-sm">3D Kamera Perspektifi</div>
+                <div className="text-xs text-white/60">
+                  Sahayı görme açısı ve top takip dinamikleri
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {CAMERA_MODES.map((cam) => (
+                <button
+                  key={cam.id}
+                  onClick={() => {
+                    playSelect();
+                    applyChange({ cameraMode: cam.id });
+                  }}
+                  className={`py-2 rounded-xl font-bold text-xs transition border ${
+                    localSettings.cameraMode === cam.id
+                      ? 'bg-sky-400 text-black border-sky-300 shadow-lg shadow-sky-400/20'
+                      : 'bg-white/5 text-white/70 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  {cam.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Pass Gameplay Mode Toggle */}
+          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-white/5 border border-white/10">
+            <div className="flex items-center gap-3">
+              <Sparkles className="w-5 h-5 text-amber-400" />
+              <div>
+                <div className="font-bold text-sm">Paslı Oyun Modu</div>
+                <div className="text-xs text-white/60">
+                  Açıkken kendi oyuncuna giden toplarda pas ve ekstra hamle hakkı kazanılır
+                </div>
               </div>
             </div>
             <button
-              type="button"
-              role="switch"
-              aria-checked={settings.soundEnabled}
-              aria-label={STRINGS.settings.soundTitle}
-              onClick={toggleSound}
-              className={`min-w-[78px] min-h-[44px] px-3.5 py-2 rounded-xl font-black text-xs transition-all shrink-0 border ${
-                settings.soundEnabled
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500 shadow-md shadow-emerald-950/60'
-                  : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border-stone-700'
+              onClick={() => {
+                playSelect();
+                applyChange({ passEnabled: !localSettings.passEnabled });
+              }}
+              className={`px-4 py-1.5 rounded-xl font-bold text-xs transition ${
+                localSettings.passEnabled
+                  ? 'bg-emerald-500 text-black shadow-lg shadow-emerald-500/20'
+                  : 'bg-white/10 text-white/60'
               }`}
             >
-              {settings.soundEnabled ? STRINGS.settings.on : STRINGS.settings.off}
+              {localSettings.passEnabled ? 'AÇIK' : 'KAPALI'}
             </button>
           </div>
 
-          {/* Vibration Toggle */}
-          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-stone-950/80 border border-stone-800">
-            <div className="flex items-center gap-3 min-w-0 pr-2">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
-                  settings.vibrationEnabled
-                    ? 'bg-amber-950/80 border-amber-700 text-amber-400'
-                    : 'bg-stone-900 border-stone-800 text-stone-500'
-                }`}
-              >
-                <Smartphone className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <span className="text-sm font-bold text-white block">{STRINGS.settings.vibrationTitle}</span>
-                <span className="text-[11px] text-stone-400 block leading-snug">
-                  {STRINGS.settings.vibrationDesc}
-                </span>
+          {/* Shot Direction Indicator Toggle */}
+          <div className="flex items-center justify-between p-3.5 rounded-2xl bg-white/5 border border-white/10">
+            <div className="flex items-center gap-3">
+              <Crosshair className="w-5 h-5 text-cyan-400" />
+              <div>
+                <div className="font-bold text-sm">Vuruş Yönü Göstergesi</div>
+                <div className="text-xs text-white/60">
+                  Nişan alırken oyuncunun ve topun gideceği yönü göster
+                </div>
               </div>
             </div>
             <button
-              type="button"
-              role="switch"
-              aria-checked={settings.vibrationEnabled}
-              aria-label={STRINGS.settings.vibrationTitle}
-              onClick={toggleVibration}
-              className={`min-w-[78px] min-h-[44px] px-3.5 py-2 rounded-xl font-black text-xs transition-all shrink-0 border ${
-                settings.vibrationEnabled
-                  ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-500 shadow-md shadow-amber-950/60'
-                  : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border-stone-700'
+              onClick={() => {
+                playSelect();
+                applyChange({ aimGuideEnabled: !localSettings.aimGuideEnabled });
+              }}
+              className={`px-4 py-1.5 rounded-xl font-bold text-xs transition ${
+                localSettings.aimGuideEnabled
+                  ? 'bg-emerald-500 text-black shadow-lg shadow-emerald-500/20'
+                  : 'bg-white/10 text-white/60'
               }`}
             >
-              {settings.vibrationEnabled ? STRINGS.settings.on : STRINGS.settings.off}
+              {localSettings.aimGuideEnabled ? 'AÇIK' : 'KAPALI'}
             </button>
+          </div>
+
+          {/* Default Difficulty */}
+          <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Shield className="w-5 h-5 text-sky-400" />
+              <div>
+                <div className="font-bold text-sm">Bot Zorluk Seviyesi</div>
+                <div className="text-xs text-white/60">
+                  Yapay zeka isabet ve savunma hızı
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {DIFFICULTY_NAMES.map((label, idx) => (
+                <button
+                  key={label}
+                  onClick={() => {
+                    playSelect();
+                    applyChange({ difficulty: idx });
+                  }}
+                  className={`py-2 rounded-xl font-bold text-xs transition border ${
+                    localSettings.difficulty === idx
+                      ? 'bg-amber-400 text-black border-amber-300 shadow-lg shadow-amber-400/20'
+                      : 'bg-white/5 text-white/70 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
-        {/* Footer */}
         <button
-          type="button"
-          onClick={onClose}
-          className="w-full min-h-[44px] py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black text-xs text-white transition-colors"
+          onClick={() => {
+            playSelect();
+            onClose();
+          }}
+          className="mt-5 w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-amber-500 text-black font-black tracking-wider uppercase text-sm hover:brightness-110 transition shadow-lg shadow-amber-500/20"
         >
-          {STRINGS.settings.close}
+          Tamam
         </button>
       </div>
     </div>

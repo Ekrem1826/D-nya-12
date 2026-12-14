@@ -17,12 +17,16 @@ import {
   MATCH_DURATION_SECONDS,
   PHYSICS_DT,
   PITCH_BOTTOM,
+  PITCH_LEFT,
+  PITCH_RIGHT,
   PITCH_TOP,
   PLAYERS_PER_TEAM,
   ROLES,
   SHOT_CLOCK_SECONDS,
   TEAMS_DATA,
   Team,
+  getRolesForTeamSize,
+  getFormationsForTeamSize,
 } from './constants.ts';
 import {
   Disk,
@@ -33,6 +37,7 @@ import {
   calculateShotPower,
   calculateTrajectoryForecast,
   canPlayerControlBall,
+  checkAndClearGoalkeeperStuckBall,
   checkDefenderInterception,
   checkMatchEnd,
   checkPassSuccess,
@@ -42,6 +47,7 @@ import {
   findClosestPlayerToBall,
   findValidPassTarget,
   formatFootballMatchMinute,
+  getTeamSizeFromDisks,
   isPlayerSelectable,
   physicsStep,
   resetDisks,
@@ -65,7 +71,8 @@ export interface AIDecision {
 
 /**
  * Shared AI decision engine for both Team 0 and Team 1.
- * Scales precision, power, reaction speed, and tactical passing by difficulty (0: Kolay, 1: Normal, 2: Zor).
+ * Scales precision, power, reaction speed, and tactical passing by difficulty (0: Kolay, 1: Normal, 2: Zor)
+ * and genuinely adapts to tactical style ('possession' Tiki-Taka, 'wings' Kanat Akını, 'offensive' Baskı, 'defensive' Katenaçyo).
  */
 export function computeAIDecision(
   disks: Disk[],
@@ -75,12 +82,14 @@ export function computeAIDecision(
   turnMode: TurnMode,
   passReceiverPlayerIndex: number | null,
   _simDisksPool?: Disk[],
-  passEnabled = true
+  passEnabled = true,
+  formationStyle: 'balanced' | 'offensive' | 'defensive' | 'wings' | 'possession' = 'balanced'
 ): AIDecision {
   const ball = disks[disks.length - 1];
-  const teamOffset = activeTeam === 1 ? PLAYERS_PER_TEAM : 0;
+  const teamSize = getTeamSizeFromDisks(disks);
+  const activeRoles = getRolesForTeamSize(teamSize);
+  const teamOffset = activeTeam === 1 ? teamSize : 0;
   const targetGoalY = activeTeam === 0 ? PITCH_TOP : PITCH_BOTTOM;
-  const ownGoalY = activeTeam === 0 ? PITCH_BOTTOM : PITCH_TOP;
   const clampedDiff = Math.min(2, Math.max(0, difficulty));
   const skillFactor = Math.min(1, Math.max(0.25, 0.42 + clampedDiff * 0.24 + (teamRating - 72) / 90));
 
@@ -96,7 +105,7 @@ export function computeAIDecision(
   ): boolean => {
     const segLen = Math.hypot(x2 - x1, y2 - y1);
     if (segLen < 1) return false;
-    for (let idx = 0; idx < PLAYERS_PER_TEAM * 2; idx++) {
+    for (let idx = 0; idx < teamSize * 2; idx++) {
       if (idx === ignoreIdxA || idx === ignoreIdxB) continue;
       const other = disks[idx];
       if (!other) continue;
@@ -118,16 +127,25 @@ export function computeAIDecision(
   const uGoalY = ballToGoalDy / ballToGoalLen;
 
   // 1. Player Selection: Pick the player with the clearest, best-aligned shot ON THE BALL
+  // Goalkeeper (role.id === 1) can be selected like any player, but receives a penalty if ball > 210px away
+  // so the AI does not unnecessarily leave its goal empty when the ball is far away.
   let candIdx = -1;
-  if (turnMode === 'PASS_RECEIVER_ONLY' && passReceiverPlayerIndex !== null) {
+  if (
+    turnMode === 'PASS_RECEIVER_ONLY' &&
+    passReceiverPlayerIndex !== null &&
+    passReceiverPlayerIndex >= 0
+  ) {
     candIdx = teamOffset + passReceiverPlayerIndex;
   } else {
     let bestPlayerScore = -Infinity;
-    for (let i = 0; i < PLAYERS_PER_TEAM; i++) {
+    for (let i = 0; i < teamSize; i++) {
       const diskIdx = teamOffset + i;
       const d = disks[diskIdx];
       if (!d) continue;
-      const role = ROLES[d.playerIndex || 0] || ROLES[0];
+      const role =
+        activeRoles[d.playerIndex || 0] ||
+        ROLES.find((r) => r.id === d.roleId) ||
+        activeRoles[0];
 
       const dxToBall = ball.x - d.x;
       const dyToBall = ball.y - d.y;
@@ -148,10 +166,25 @@ export function computeAIDecision(
 
       pScore += cosGoalAlign * 175;
 
+      if (role.id === 1) {
+        if (distToBall > 210) {
+          // Penalize selecting the goalkeeper when the ball is far (> 210px) so the AI doesn't vacate its goal unnecessarily
+          pScore -= 360 + (distToBall - 210) * 1.4;
+        } else if (distToBall <= 145) {
+          // Ball is near own penalty box / danger zone: goalkeeper actively steps up to clear, pass, or shoot
+          pScore += 95;
+        }
+      }
+
       if (role.finishingBonus || role.precisionBonus) pScore += 45;
-      // Keep goalkeeper protecting goal unless ball is near own penalty box
-      if (role.id === 1 && Math.abs(ball.y - ownGoalY) > 130) {
-        pScore -= 420;
+
+      // Tactical style role preference
+      if (formationStyle === 'possession' && (role.number === 5 || role.number === 10)) {
+        pScore += 75; // Tiki-Taka favors playmakers
+      } else if (formationStyle === 'wings' && (role.number === 3 || role.number === 4)) {
+        pScore += 85; // Wing attack favors wing-backs
+      } else if (formationStyle === 'offensive' && (role.number === 7 || role.number === 10)) {
+        pScore += 80; // Offensive press favors forwards
       }
 
       if (pScore > bestPlayerScore) {
@@ -163,12 +196,12 @@ export function computeAIDecision(
 
   if (candIdx === -1 || !disks[candIdx]) {
     const closest = findClosestPlayerToBall(disks, activeTeam);
-    candIdx = closest ? closest.diskIndex : teamOffset + (PLAYERS_PER_TEAM - 1);
+    candIdx = closest ? closest.diskIndex : teamOffset + (teamSize - 1);
   }
 
   const playerDisk = disks[candIdx];
   const playerIndex = playerDisk.playerIndex ?? (candIdx - teamOffset);
-  const role = ROLES[playerIndex] || ROLES[0];
+  const role = activeRoles[playerIndex] || ROLES.find((r) => r.id === playerDisk.roleId) || activeRoles[0];
 
   const dxPB = ball.x - playerDisk.x;
   const dyPB = ball.y - playerDisk.y;
@@ -187,28 +220,42 @@ export function computeAIDecision(
     disks.length - 1
   );
 
-  // 2. Tactical Pass Check (Opponent team actively passes to open forward teammates!)
+  // 2. Tactical Pass Check (Adapted to team's tactical formation style!)
   let passTargetTeammateDiskIdx = -1;
   let indirectPassTeammateDiskIdx = -1;
   const shooterInInteractionRadius = canPlayerControlBall(playerDisk, ball, PASS_CONTACT_RADIUS);
+  const distBallToTargetGoal = Math.abs(targetGoalY - ball.y);
 
-  // Pass on FREE_CHOICE turns to build up attacks and avoid infinite pass loops
-  if (passEnabled && turnMode === 'FREE_CHOICE') {
+  // Tiki-Taka and Wings styles can also chain a 2nd pass on PASS_RECEIVER_ONLY if far from goal
+  const allowPassThisTurn =
+    passEnabled &&
+    (turnMode === 'FREE_CHOICE' ||
+      ((formationStyle === 'possession' || formationStyle === 'wings') &&
+        distBallToTargetGoal > 215 &&
+        isGoalShotBlocked));
+
+  if (allowPassThisTurn) {
     let bestPassScore = -Infinity;
-    for (let i = 0; i < PLAYERS_PER_TEAM; i++) {
+    for (let i = 0; i < teamSize; i++) {
       if (i === playerIndex) continue;
       const tmDiskIdx = teamOffset + i;
       const tm = disks[tmDiskIdx];
       if (!tm) continue;
-      const tmRole = ROLES[tm.playerIndex || 0] || ROLES[0];
-      if (tmRole.id === 1) continue; // Don't pass backwards to goalkeeper
+      const tmRole = activeRoles[tm.playerIndex || 0] || ROLES.find((r) => r.id === tm.roleId) || activeRoles[0];
 
       const distBallToTm = Math.hypot(tm.x - ball.x, tm.y - ball.y);
       const distShooterToTm = Math.hypot(tm.x - playerDisk.x, tm.y - playerDisk.y);
 
       if (distBallToTm <= PASS_MAX_DISTANCE - 15 && distShooterToTm <= PASS_MAX_DISTANCE && distBallToTm > 26) {
         const forwardGain = activeTeam === 0 ? playerDisk.y - tm.y : tm.y - playerDisk.y;
-        const isTeammateMoreAdvanced = forwardGain > 8;
+        const isSafeKeeperOption =
+          tmRole.id === 1 &&
+          (isGoalShotBlocked || formationStyle === 'possession') &&
+          forwardGain > -170 &&
+          distBallToTm <= 240;
+        const isTeammateMoreAdvanced =
+          isSafeKeeperOption ||
+          (formationStyle === 'possession' ? forwardGain > -22 : forwardGain > 8);
         const uBTx = (tm.x - ball.x) / distBallToTm;
         const uBTy = (tm.y - ball.y) / distBallToTm;
         const passAlignCos = uPBx * uBTx + uPBy * uBTy;
@@ -216,19 +263,60 @@ export function computeAIDecision(
         const laneBlocked = isSegmentBlocked(ball.x, ball.y, tm.x, tm.y, ball.r + 4, candIdx, tmDiskIdx);
         if (laneBlocked) continue;
 
+        // Compute tactical style pass bonus
+        let styleBonus = 0;
+        if (tmRole.id === 1) {
+          // Goalkeeper is evaluated as a safe recycle / support option when blocked, but slightly lower priority than open forwards
+          styleBonus += isGoalShotBlocked ? 115 : -65;
+        }
+        const wideDist = Math.abs(tm.x - CENTER_X);
+        if (formationStyle === 'possession') {
+          // Tiki-Taka loves crisp short-to-medium passes (< 220px) and playmakers
+          if (distBallToTm < 220) styleBonus += 170;
+          if (tmRole.number === 10 || tmRole.number === 5) styleBonus += 85;
+        } else if (formationStyle === 'wings') {
+          // Kanat Akını loves switching the ball out wide to the wings
+          if (wideDist > 85) styleBonus += 210;
+          if (tmRole.number === 3 || tmRole.number === 4) styleBonus += 95;
+        } else if (formationStyle === 'defensive') {
+          // Katenaçyo loves long counter-attacking balls to the lone striker (#7)
+          if (forwardGain > 130 && (tmRole.number === 7 || tmRole.number === 10)) {
+            styleBonus += 195;
+          }
+        } else if (formationStyle === 'offensive') {
+          // Baskı prefers direct shots if close to goal
+          if (distBallToTargetGoal < 260 && !isGoalShotBlocked) {
+            styleBonus -= 180;
+          }
+        }
+
+        const widthPenalty =
+          formationStyle === 'wings' ? -wideDist * 0.35 : wideDist * 0.25;
+
         if (shooterInInteractionRadius) {
-          // Shooter already controls the ball: can pass in any forward or open direction
-          if ((isTeammateMoreAdvanced || isGoalShotBlocked || role.id <= 6) && passAlignCos > -0.35) {
-            const score = forwardGain * 1.8 + passAlignCos * 70 - Math.abs(tm.x - CENTER_X) * 0.25;
-            if (score > bestPassScore) {
+          const wantsToPass =
+            isTeammateMoreAdvanced ||
+            isGoalShotBlocked ||
+            role.id <= 6 ||
+            (formationStyle === 'possession' && distBallToTargetGoal > 190) ||
+            (formationStyle === 'wings' && wideDist > 85 && distBallToTargetGoal > 180);
+
+          if (wantsToPass && passAlignCos > -0.35) {
+            const score =
+              forwardGain * 1.8 + passAlignCos * 70 - widthPenalty + styleBonus;
+            if (score > bestPassScore && score > 40) {
               bestPassScore = score;
               passTargetTeammateDiskIdx = tmDiskIdx;
             }
           }
-        } else if (distToBall <= 115 && (role.id <= 6 || isGoalShotBlocked) && isTeammateMoreAdvanced && passAlignCos > 0.4) {
-          // Shooter is approaching a loose ball in defense/midfield: strike ball toward open forward teammate
-          const score = forwardGain * 1.5 + passAlignCos * 90;
-          if (score > bestPassScore) {
+        } else if (
+          distToBall <= 125 &&
+          (role.id <= 6 || isGoalShotBlocked || formationStyle === 'possession' || formationStyle === 'wings') &&
+          isTeammateMoreAdvanced &&
+          passAlignCos > 0.35
+        ) {
+          const score = forwardGain * 1.5 + passAlignCos * 90 + styleBonus;
+          if (score > bestPassScore && score > 50) {
             bestPassScore = score;
             indirectPassTeammateDiskIdx = tmDiskIdx;
           }
@@ -259,6 +347,67 @@ export function computeAIDecision(
     const goalMouthSpread = (GOAL_RIGHT - GOAL_LEFT - 32) * (0.45 + 0.35 * skillFactor);
     desiredBallTargetX = CENTER_X + (Math.random() - 0.5) * goalMouthSpread;
     desiredBallTargetY = targetGoalY;
+
+    // Hard AI (difficulty === 2): If direct line to goal is blocked, evaluate a single-bank side-wall reflection shot
+    if (clampedDiff === 2 && isGoalShotBlocked) {
+      const candidateWalls = [PITCH_LEFT + ball.r, PITCH_RIGHT - ball.r];
+      let bestBankScore = -Infinity;
+      let bankTargetX = desiredBallTargetX;
+      let bankTargetY = desiredBallTargetY;
+
+      for (const wallX of candidateWalls) {
+        const mirroredGoalX = 2 * wallX - desiredBallTargetX;
+        const dxMirror = mirroredGoalX - ball.x;
+        if (Math.abs(dxMirror) < 12) continue;
+        const tWall = (wallX - ball.x) / dxMirror;
+        if (tWall <= 0.12 || tWall >= 0.88) continue;
+        const bounceY = ball.y + tWall * (targetGoalY - ball.y);
+        if (bounceY <= PITCH_TOP + 35 || bounceY >= PITCH_BOTTOM - 35) continue;
+
+        const leg1Blocked = isSegmentBlocked(
+          ball.x,
+          ball.y,
+          wallX,
+          bounceY,
+          ball.r + 3,
+          candIdx,
+          disks.length - 1
+        );
+        if (leg1Blocked) continue;
+
+        const leg2Blocked = isSegmentBlocked(
+          wallX,
+          bounceY,
+          desiredBallTargetX,
+          targetGoalY,
+          ball.r + 3,
+          candIdx,
+          disks.length - 1
+        );
+        if (leg2Blocked) continue;
+
+        const leg1Dx = wallX - ball.x;
+        const leg1Dy = bounceY - ball.y;
+        const leg1Len = Math.hypot(leg1Dx, leg1Dy) || 1;
+        const alignCos = (uPBx * leg1Dx + uPBy * leg1Dy) / leg1Len;
+        const totalPathLen =
+          leg1Len + Math.hypot(desiredBallTargetX - wallX, targetGoalY - bounceY);
+
+        if (alignCos > 0.05) {
+          const bankScore = alignCos * 260 - totalPathLen * 0.25;
+          if (bankScore > bestBankScore) {
+            bestBankScore = bankScore;
+            bankTargetX = wallX;
+            bankTargetY = bounceY;
+          }
+        }
+      }
+
+      if (bestBankScore > -Infinity) {
+        desiredBallTargetX = bankTargetX;
+        desiredBallTargetY = bankTargetY;
+      }
+    }
   }
 
   const btDx = desiredBallTargetX - ball.x;
@@ -328,7 +477,9 @@ export function computeAIDecision(
     aimVy,
     playerDisk.r,
     10,
-    0.026
+    0.026,
+    0,
+    false
   );
 
   return {
@@ -395,15 +546,19 @@ export function simulateSingleMatchForTest(
   formationAId = 'classic',
   formationBId = 'classic',
   difficulty = 1,
-  isKnockout = false
+  isKnockout = false,
+  playersPerTeam = PLAYERS_PER_TEAM,
+  matchDurationSeconds = MATCH_DURATION_SECONDS
 ): SingleMatchSimResult {
-  const formA = FORMATIONS.find((f) => f.id === formationAId) || FORMATIONS[0];
-  const formB = FORMATIONS.find((f) => f.id === formationBId) || FORMATIONS[0];
+  const teamSize = Math.max(5, Math.min(8, Math.round(playersPerTeam)));
+  const sizeFormations = getFormationsForTeamSize(teamSize);
+  const formA = sizeFormations.find((f) => f.id === formationAId) || sizeFormations[0];
+  const formB = sizeFormations.find((f) => f.id === formationBId) || sizeFormations[0];
 
-  let disks = resetDisks(formA.positions, formB.positions);
+  let disks = resetDisks(formA.positions, formB.positions, teamSize);
   const simPool: Disk[] = disks.map((d) => ({ ...d }));
 
-  let remainingSeconds = MATCH_DURATION_SECONDS;
+  let remainingSeconds = matchDurationSeconds;
   let elapsedRegularSeconds = 0;
   let elapsedExtraSeconds = 0;
   let isExtraTime = false;
@@ -424,6 +579,7 @@ export function simulateSingleMatchForTest(
   let waitTimer = 0.2;
   let moveElapsedSeconds = 0;
   let stationarySecondsWithoutTurnAdvance = 0;
+  let gkStuckTimer = 0;
   let deadlocked = false;
 
   let passesCompleted = 0;
@@ -468,7 +624,7 @@ export function simulateSingleMatchForTest(
       }
 
       // Invariant 1: Permanent player-player overlap check when disks are at rest
-      const totalPlayers = PLAYERS_PER_TEAM * 2;
+      const totalPlayers = teamSize * 2;
       for (let i = 0; i < totalPlayers; i++) {
         for (let j = i + 1; j < totalPlayers; j++) {
           const p1 = disks[i];
@@ -481,6 +637,14 @@ export function simulateSingleMatchForTest(
       }
     } else {
       stationarySecondsWithoutTurnAdvance = 0;
+    }
+
+    // Auto-clear ball if stuck on/in front of goalkeeper for >= 1.8s
+    if (phase === 'move') {
+      const gkClear = checkAndClearGoalkeeperStuckBall(disks, gkStuckTimer, dt, 1.8);
+      gkStuckTimer = gkClear.nextTimer;
+    } else {
+      gkStuckTimer = 0;
     }
 
     // Decrement match clock
@@ -546,7 +710,7 @@ export function simulateSingleMatchForTest(
           if (passReceiverPlayerIndex === null) {
             violations.outsidePassContactRadiusOrExtraTurn++;
           } else {
-            const recDisk = disks[turn * PLAYERS_PER_TEAM + passReceiverPlayerIndex];
+            const recDisk = disks[turn * teamSize + passReceiverPlayerIndex];
             const ball = disks[disks.length - 1];
             if (!canPlayerControlBall(recDisk, ball, PASS_CONTACT_RADIUS)) {
               violations.outsidePassContactRadiusOrExtraTurn++;
@@ -615,14 +779,12 @@ export function simulateSingleMatchForTest(
             ballStartY: kickOriginY,
             aimDirX: passDirX,
             aimDirY: passDirY,
-            endlineHit: false,
-            sidelineHit: false,
             extraShotAlreadyGranted: extraShotGrantedThisTurn,
           };
 
           shooterDisk.vx = passDirX * 30;
           shooterDisk.vy = passDirY * 30;
-          const passSpeed = Math.min(460, distBallToTm * 1.68 + 120);
+          const passSpeed = Math.min(620, distBallToTm * 1.85 + 140);
           ball.vx = passDirX * passSpeed;
           ball.vy = passDirY * passSpeed;
         } else {
@@ -638,8 +800,6 @@ export function simulateSingleMatchForTest(
             ballStartY: ball.y,
             aimDirX: decision.vx / speed,
             aimDirY: decision.vy / speed,
-            endlineHit: false,
-            sidelineHit: false,
             extraShotAlreadyGranted: extraShotGrantedThisTurn,
           };
 
@@ -732,13 +892,6 @@ export function simulateSingleMatchForTest(
               activeShotContext.ballStartY = prevY;
             }
           }
-        }
-
-        if (res.endlineOut && activeShotContext) {
-          activeShotContext.endlineHit = true;
-        }
-        if (res.sidelineHit && activeShotContext) {
-          activeShotContext.sidelineHit = true;
         }
 
         if (targetTeammateDiskIdx >= 0 && disks[targetTeammateDiskIdx]) {
@@ -865,7 +1018,7 @@ export function simulateSingleMatchForTest(
           phase = 'end';
           break;
         }
-        disks = resetDisks(formA.positions, formB.positions);
+        disks = resetDisks(formA.positions, formB.positions, teamSize);
         const resetBall = disks[disks.length - 1];
         if (resetBall.x !== CENTER_X || resetBall.y !== CENTER_Y) {
           violations.doubleGoalOrInconsistentScore++;
@@ -889,8 +1042,8 @@ export function simulateSingleMatchForTest(
     violations.doubleGoalOrInconsistentScore++;
   }
 
-  // Invariant 7: Match ended in defined time (180s)
-  if (Math.abs(elapsedRegularSeconds - MATCH_DURATION_SECONDS) > 1.5 || !isMatchFinished) {
+  // Invariant 7: Match ended in defined time
+  if (Math.abs(elapsedRegularSeconds - matchDurationSeconds) > 1.5 || !isMatchFinished) {
     violations.invalidMatchDuration++;
   }
 
@@ -944,7 +1097,8 @@ export function run30MatchAutotest(logToConsole = true): AutotestSummaryReport {
       formationA,
       formationB,
       difficulty,
-      isKnockout
+      isKnockout,
+      8
     );
 
     matches.push(res);
@@ -995,6 +1149,105 @@ export function run30MatchAutotest(logToConsole = true): AutotestSummaryReport {
     totalViolations,
     violationsByRule: totalViolationsByRule,
     matches,
+  };
+}
+
+export interface BalanceSizeStats {
+  playersPerTeam: number;
+  matchesPlayed: number;
+  teamAWins: number;
+  teamBWins: number;
+  draws: number;
+  teamAWinRate: number;
+  teamBWinRate: number;
+  avgGoals: number;
+  violations: number;
+}
+
+export interface BalanceSimulationReport {
+  totalMatches: number;
+  maxWinRate: number;
+  balancedUnder90Percent: boolean;
+  byTeamSize: Record<number, BalanceSizeStats>;
+}
+
+/**
+ * Runs a multi-size balance simulation across 5, 6, 7, and 8 players per team
+ * and Easy/Normal/Hard difficulties, verifying no side exceeds a 90% win rate.
+ */
+export function runBalanceSimulation(
+  matchesPerSize = 50,
+  teamSizes: number[] = [5, 6, 7, 8],
+  logToConsole = false
+): BalanceSimulationReport {
+  const byTeamSize: Record<number, BalanceSizeStats> = {};
+  let totalMatches = 0;
+  let maxWinRate = 0;
+
+  for (const size of teamSizes) {
+    let teamAWins = 0;
+    let teamBWins = 0;
+    let draws = 0;
+    let totalGoals = 0;
+    let violations = 0;
+
+    for (let i = 0; i < matchesPerSize; i++) {
+      totalMatches++;
+      const difficulty = i % 3;
+      const teamA = TEAMS_DATA[(i * 3 + size) % TEAMS_DATA.length];
+      let teamB = TEAMS_DATA[(i * 7 + size + 5) % TEAMS_DATA.length];
+      if (teamB.id === teamA.id) {
+        teamB = TEAMS_DATA[(teamA.id + 1) % TEAMS_DATA.length];
+      }
+      const formationA = FORMATIONS[i % FORMATIONS.length].id;
+      const formationB = FORMATIONS[(i + 2) % FORMATIONS.length].id;
+
+      const res = simulateSingleMatchForTest(
+        totalMatches,
+        teamA,
+        teamB,
+        formationA,
+        formationB,
+        difficulty,
+        false,
+        size,
+        60
+      );
+
+      if (res.scoreA > res.scoreB) teamAWins++;
+      else if (res.scoreB > res.scoreA) teamBWins++;
+      else draws++;
+
+      totalGoals += res.scoreA + res.scoreB;
+      violations += Object.values(res.violations).reduce((a, b) => a + b, 0);
+    }
+
+    const teamAWinRate = Math.round((teamAWins / Math.max(1, matchesPerSize)) * 1000) / 1000;
+    const teamBWinRate = Math.round((teamBWins / Math.max(1, matchesPerSize)) * 1000) / 1000;
+    maxWinRate = Math.max(maxWinRate, teamAWinRate, teamBWinRate);
+
+    byTeamSize[size] = {
+      playersPerTeam: size,
+      matchesPlayed: matchesPerSize,
+      teamAWins,
+      teamBWins,
+      draws,
+      teamAWinRate,
+      teamBWinRate,
+      avgGoals: Math.round((totalGoals / Math.max(1, matchesPerSize)) * 100) / 100,
+      violations,
+    };
+  }
+
+  if (logToConsole) {
+    console.table(byTeamSize);
+  }
+
+  return {
+    totalMatches,
+    maxWinRate,
+    balancedUnder90Percent: maxWinRate < 0.9,
+    byTeamSize,
   };
 }
 

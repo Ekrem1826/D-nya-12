@@ -4,7 +4,12 @@
  */
 
 import React from 'react';
-import { FORMATIONS, TacticalFormation, ROLES } from '../game/constants.ts';
+import {
+  TacticalFormation,
+  getFormationsForTeamSize,
+  getRolesForTeamSize,
+} from '../game/constants.ts';
+import { TeamSizeOption } from '../game/settings.ts';
 import { X, Check } from 'lucide-react';
 
 interface FormationSelectorProps {
@@ -14,6 +19,7 @@ interface FormationSelectorProps {
   onSelectFormation: (formationId: string) => void;
   teamColor?: string;
   isCompact?: boolean;
+  teamSize?: TeamSizeOption;
 }
 
 export const FormationSelector: React.FC<FormationSelectorProps> = ({
@@ -22,8 +28,12 @@ export const FormationSelector: React.FC<FormationSelectorProps> = ({
   selectedFormationId,
   onSelectFormation,
   teamColor = '#e30a17',
+  teamSize = 8,
 }) => {
   if (!isOpen) return null;
+
+  const activeFormations = getFormationsForTeamSize(teamSize);
+  const activeRoles = getRolesForTeamSize(teamSize);
 
   return (
     <div
@@ -37,7 +47,7 @@ export const FormationSelector: React.FC<FormationSelectorProps> = ({
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-stone-800 bg-stone-950/80">
           <div>
             <h2 id="formation-modal-title" className="text-lg sm:text-xl font-bold tracking-tight text-white flex items-center gap-2">
-              📋 Taktiksel Saha Dizilişleri
+              📋 Taktiksel Saha Dizilişleri ({teamSize}v{teamSize})
             </h2>
             <p className="text-xs text-stone-400 mt-0.5">
               Takımın sahaya yayılışını ve oyun stratejini belirle
@@ -54,7 +64,7 @@ export const FormationSelector: React.FC<FormationSelectorProps> = ({
 
         {/* Formation Cards */}
         <div className="overflow-y-auto p-4 space-y-3 scrollable-view">
-          {FORMATIONS.map((f: TacticalFormation) => {
+          {activeFormations.map((f: TacticalFormation) => {
             const isSelected = selectedFormationId === f.id;
             return (
               <button
@@ -91,9 +101,9 @@ export const FormationSelector: React.FC<FormationSelectorProps> = ({
                   <div className="absolute left-1 right-1 top-1/2 border-t border-white/20 pointer-events-none" />
                   <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full border border-white/20 pointer-events-none" />
 
-                  {/* Render 7 player dots */}
+                  {/* Render dynamic player dots for current teamSize */}
                   {f.positions.map((pos, idx) => {
-                    const role = ROLES[idx];
+                    const role = activeRoles[idx] || activeRoles[activeRoles.length - 1];
                     // Normalize position (pitch width = 400, height = 680)
                     const leftPct = (pos[0] / 400) * 100;
                     const topPct = (pos[1] / 680) * 100;
