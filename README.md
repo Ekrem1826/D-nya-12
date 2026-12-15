@@ -2,6 +2,14 @@
 
 Tek telefonda bota karşı hızlı maç, iki kişilik maç, millî takımlarla turnuva ve 10 atışlık frikik antrenmanı oynanabilir. Oyun için ağ bağlantısı gerekmez. Kayıtlar cihazdaki uygulama verilerinde saklanır.
 
+## Turnuva ve diziliş
+
+Ülkeni seçtikten sonra zorluk seviyesini ve maç süresini belirle. Bu iki ayar turnuva sonuna kadar sabit kalır. Hızlı maç ayarları kayıtlı turnuvayı etkilemez.
+
+Hazır dizilişlerden birini seç veya **Özel diziliş** düğmesine dokun. Kaleci dışındaki oyuncuları sürükleyebilir ya da oyuncuyu seçip sahada boş bir yere dokunabilirsin. Ceza sahalarını ve santra noktasını boş bırak. **Turnuvayı Başlat** ile diziliş kaydedilir. Turnuva sırasında taktik menüsünden kaydettiğin dizilişe dönebilirsin.
+
+Kaleciler kale önünde sağa sola adım atar. İsabetli pasın ardından topu alan oyuncuyla istediğin yöne vurmak için parmağını o yönün tersine çekip bırak. Çizgi güç arttıkça beyazdan sarıya ve turuncuya döner. Pembe çizgi pası gösterir.
+
 ## Android'de deneme
 
 GitHub Actions içindeki **Fiske Mobil** çalışmasının **Fiske-Futbol-Android** paketini indir ve ZIP'i aç.

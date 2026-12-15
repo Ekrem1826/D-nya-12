@@ -105,9 +105,10 @@ export function Home(props: Props) {
           <button aria-label="Kapat" onClick={close} autoFocus><X size={21}/></button>
         </header>
         {panel === 'settings' ? <>
-          <Options label="Bot zorluğu" value={settings.difficulty}
+          <p>Turnuva zorluğu ve süresi yalnızca turnuva kurulurken seçilir.</p>
+          <Options label="Hızlı maç zorluğu" value={settings.difficulty}
             options={DIFFICULTY_NAMES.map((n,i) => [i,n] as const)} change={difficulty => update({difficulty})}/>
-          <Options label="Maç süresi" value={settings.matchDurationMinutes}
+          <Options label="Hızlı maç süresi" value={settings.matchDurationMinutes}
             options={MATCH_DURATION_MINUTES_OPTIONS.map(n => [n, n + ' dk'] as const)}
             change={matchDurationMinutes => update({matchDurationMinutes})}/>
           <Options label="Stadyum ışığı" value={settings.stadiumTime}
@@ -134,7 +135,7 @@ export function Home(props: Props) {
           <h3>2 · Çek ve bırak</h3>
           <p>Vurmak istediğin yönün tersine sürükle. Daha fazla çekersen vuruş güçlenir. Vazgeçmek için parmağını başlangıç noktasına geri getir.</p>
           <h3>3 · Pasla devam et</h3>
-          <p>Paslı oyunda isabetli pas ek hamle kazandırır. Sıradaki vuruşu çift çizgiyle işaretlenen pas alıcısı yapar.</p>
+          <p>Paslı oyunda isabetli pas ek hamle kazandırır. Pası alan oyuncuyla her yöne şut çekebilirsin.</p>
           <h3>4 · Kamerayı ayarla</h3>
           <p>İki parmakla yakınlaştır. Tüm sahayı görmek için üstteki kamera düğmesinden Taktik veya Kuşbakışı görünümünü seç.</p>
           <h3><Sparkles size={16}/> Özel yetenekler</h3>

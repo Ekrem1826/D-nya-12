@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { paintGrass, playerMarker, contactShade, floodGlow, roofTexture } from './stadiumArt';
 import { fitPitch } from '../game/framing';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   BALL_RADIUS,
@@ -102,6 +103,10 @@ interface PlayerRig {
   headGroup: THREE.Group;
   leftArmPivot: THREE.Group;
   rightArmPivot: THREE.Group;
+  leftElbow: THREE.Group;
+  rightElbow: THREE.Group;
+  leftKnee: THREE.Group;
+  rightKnee: THREE.Group;
   leftLegPivot: THREE.Group;
   rightLegPivot: THREE.Group;
   baseRing: THREE.Mesh;
@@ -1652,8 +1657,8 @@ export class Pitch3DSceneController {
       this.sharedPlayerGeometries = {
         stamBg: new THREE.PlaneGeometry(13.2, 2.1),
         stamFill: new THREE.PlaneGeometry(12.2, 1.35),
-        pelvis: new THREE.BoxGeometry(10.6, 5.6, 6.8),
-        torso: new THREE.BoxGeometry(12.4, 13.6, 7.5),
+        pelvis: new RoundedBoxGeometry(10.6, 5.6, 6.8, 1, 1.6),
+        torso: new RoundedBoxGeometry(12.8, 13.8, 7.5, 2, 2.3),
         collar: new THREE.CylinderGeometry(3.1, 3.5, 1.4, 12),
         neck: new THREE.CylinderGeometry(2.1, 2.4, 3, 10),
         head: new THREE.SphereGeometry(4.6, 14, 14),
@@ -1670,13 +1675,20 @@ export class Pitch3DSceneController {
         armband: new THREE.CylinderGeometry(2.28, 2.22, 1.8, 10),
         forearm: new THREE.CylinderGeometry(1.75, 1.5, 6.5, 10),
         fieldHand: new THREE.SphereGeometry(1.75, 8, 8),
-        gkHand: new THREE.BoxGeometry(3.5, 3.9, 2.7),
+        gkHand: new RoundedBoxGeometry(4.2, 4.4, 3.2, 1, 1),
         thigh: new THREE.CylinderGeometry(2.65, 2.25, 5.8, 10),
         knee: new THREE.SphereGeometry(2.05, 8, 8),
         shin: new THREE.CylinderGeometry(2.05, 1.68, 6.2, 10),
-        boot: new THREE.BoxGeometry(3.5, 2.4, 6.4),
+        boot: new RoundedBoxGeometry(3.65, 2.65, 6.5, 1, 1),
         stripe: new THREE.BoxGeometry(3.6, 0.9, 2.2),
       };
+      // Taper the shirt at the waist while retaining the jersey texture UVs.
+      const shirt = this.sharedPlayerGeometries.torso;
+      const pos = shirt.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        pos.setX(i, pos.getX(i) * (0.93 + pos.getY(i) * 0.013));
+      }
+      shirt.computeVertexNormals();
     }
     return this.sharedPlayerGeometries;
   }
@@ -1832,8 +1844,8 @@ export class Pitch3DSceneController {
       const skinMat = skinMats[(i + teamObj.id) % skinMats.length];
       const hairMat = hairMats[(i * 3 + teamObj.id) % hairMats.length];
 
-      // Uniform character scale (no role-radius stretching on goalkeeper)
-      const scale = 1.16;
+      // Small height differences are independent of collision radii.
+      const scale = isGoalkeeper ? 1.2 : 1.12 + (role.number % 4) * 0.02;
 
       const root = new THREE.Group();
 
@@ -1981,7 +1993,8 @@ export class Pitch3DSceneController {
 
       // Head & Hair Group (Shared geometries)
       const headGroup = new THREE.Group();
-      headGroup.position.set(0, 31.5, 0);
+      headGroup.position.set(0, 31.5, 0.45);
+      headGroup.scale.set(0.81, 0.95, 0.88);
 
       const neck = new THREE.Mesh(sharedGeos.neck, skinMat);
       neck.position.y = 0.5;
@@ -1994,7 +2007,18 @@ export class Pitch3DSceneController {
 
       const hair = new THREE.Mesh(sharedGeos.hair, hairMat);
       hair.position.y = 4.95;
-      hair.rotation.x = -0.22;
+      hair.rotation.x = 0.3;
+      hair.scale.y = 0.92 + ((i + teamObj.id) % 4) * 0.115;
+      const nose = new THREE.Mesh(sharedGeos.fieldHand, skinMat);
+      nose.scale.set(0.37, 0.56, 0.5);
+      nose.position.set(0, 4, 4.35);
+      headGroup.add(nose);
+      for (const side of [-1, 1]) {
+        const eye = new THREE.Mesh(sharedGeos.fieldHand, bootMat);
+        eye.position.set(side * 1.65, 5.1, 4.23);
+        eye.scale.setScalar(0.23);
+        headGroup.add(eye);
+      }
       headGroup.add(hair);
 
       bodyPivot.add(headGroup);
@@ -2002,7 +2026,7 @@ export class Pitch3DSceneController {
       // Left & Right Arms (articulated at shoulder y = 28.2, using shared geometries)
       const buildArm = (sideSign: number) => {
         const armPivot = new THREE.Group();
-        armPivot.position.set(sideSign * 7.6, 28.2, 0);
+        armPivot.position.set(sideSign * 7.2, 27.6, 0);
 
         const sleeve = new THREE.Mesh(sharedGeos.sleeve, jerseyMat);
         sleeve.position.y = -2.5;
@@ -2015,23 +2039,26 @@ export class Pitch3DSceneController {
           armPivot.add(band);
         }
 
-        const forearm = new THREE.Mesh(sharedGeos.forearm, skinMat);
-        forearm.position.y = -8.0;
-        armPivot.add(forearm);
+        const elbow = new THREE.Group();
+        elbow.position.y = -4.85;
+        armPivot.add(elbow);
+        const forearm = new THREE.Mesh(sharedGeos.forearm, isGoalkeeper ? sockMat : skinMat);
+        forearm.position.y = -3.0;
+        elbow.add(forearm);
 
         const hand = new THREE.Mesh(
           isGoalkeeper ? sharedGeos.gkHand : sharedGeos.fieldHand,
           isGoalkeeper ? gkGloveMat : skinMat
         );
-        hand.position.y = -11.8;
-        armPivot.add(hand);
+        hand.position.y = -6.75;
+        elbow.add(hand);
 
         bodyPivot.add(armPivot);
-        return armPivot;
+        return { armPivot, elbow };
       };
 
-      const leftArmPivot = buildArm(-1);
-      const rightArmPivot = buildArm(1);
+      const { armPivot: leftArmPivot, elbow: leftElbow } = buildArm(-1);
+      const { armPivot: rightArmPivot, elbow: rightElbow } = buildArm(1);
 
       // Left & Right Legs (articulated at hip y = 13.5, using shared geometries)
       const buildLeg = (sideSign: number) => {
@@ -2046,30 +2073,34 @@ export class Pitch3DSceneController {
         knee.position.y = -6.0;
         legPivot.add(knee);
 
+        const kneePivot = new THREE.Group();
+        kneePivot.position.y = -6;
+        legPivot.add(kneePivot);
         const shin = new THREE.Mesh(sharedGeos.shin, sockMat);
-        shin.position.y = -9.1;
-        legPivot.add(shin);
+        shin.position.y = -3.1;
+        kneePivot.add(shin);
 
         const boot = new THREE.Mesh(sharedGeos.boot, bootMat);
-        boot.position.set(0, -12.3, 1.25);
-        legPivot.add(boot);
+        boot.position.set(0, -6.3, 1.25);
+        kneePivot.add(boot);
 
         const stripe = new THREE.Mesh(sharedGeos.stripe, bootStripeMat);
-        stripe.position.set(0, -11.8, 1.6);
-        legPivot.add(stripe);
+        stripe.position.set(0, -5.8, 1.6);
+        kneePivot.add(stripe);
 
         bodyPivot.add(legPivot);
-        return legPivot;
+        return { legPivot, kneePivot };
       };
 
-      const leftLegPivot = buildLeg(-1);
-      const rightLegPivot = buildLeg(1);
+      const { legPivot: leftLegPivot, kneePivot: leftKnee } = buildLeg(-1);
+      const { legPivot: rightLegPivot, kneePivot: rightKnee } = buildLeg(1);
 
       this.scene.add(root);
       this.playerRigs.push({
         root,
         bodyPivot,
         headGroup,
+        leftKnee, rightKnee, leftElbow, rightElbow,
         leftArmPivot,
         rightArmPivot,
         leftLegPivot,
@@ -2233,61 +2264,69 @@ export class Pitch3DSceneController {
       new THREE.Vector3(0, 1.4, -60),
     ]);
     const lineMat = new THREE.LineBasicMaterial({
-      color: 0x22c55e,
+      color: 0xffffff,
       transparent: true,
+      toneMapped: false,
       opacity: 0.95,
     });
     const aimArrowLine = new THREE.Line(lineGeo, lineMat);
     aimGroup.add(aimArrowLine);
 
     // Bold 3D Drop-Shadow Ribbon under the aim arrow for high contrast on turf
-    const shadowGeo = new THREE.PlaneGeometry(7.2, 1);
-    shadowGeo.rotateX(-Math.PI / 2);
+    const shadowGeo = new THREE.PlaneGeometry(10, 1);
+
     const shadowMat = new THREE.MeshBasicMaterial({
       color: 0x020617,
       transparent: true,
+      toneMapped: false,
       opacity: 0.65,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     const aimShadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
     aimShadowMesh.visible = false;
+    aimShadowMesh.renderOrder = 1;
     aimGroup.add(aimShadowMesh);
 
     // Bold 3D Aim Arrow Shaft (scales dynamically with pull power)
-    const shaftGeo = new THREE.PlaneGeometry(4.6, 1);
-    shaftGeo.rotateX(-Math.PI / 2);
+    const shaftGeo = new THREE.PlaneGeometry(5.8, 1);
+
     const shaftMat = new THREE.MeshBasicMaterial({
-      color: 0x22c55e,
+      color: 0xffffff,
       transparent: true,
+      toneMapped: false,
       opacity: 0.96,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     const aimShaftMesh = new THREE.Mesh(shaftGeo, shaftMat);
     aimShaftMesh.visible = false;
+    aimShaftMesh.renderOrder = 2;
     aimGroup.add(aimShaftMesh);
 
     // Bold 3D Arrowhead Cone/Triangle on the turf
     const headGeo = new THREE.ConeGeometry(6.8, 14, 3);
     headGeo.rotateX(Math.PI / 2);
     const headMat = new THREE.MeshBasicMaterial({
-      color: 0x22c55e,
+      color: 0xffffff,
       transparent: true,
+      toneMapped: false,
       opacity: 0.98,
       depthWrite: false,
     });
     const aimHeadMesh = new THREE.Mesh(headGeo, headMat);
     aimHeadMesh.visible = false;
+    aimHeadMesh.renderOrder = 3;
     aimGroup.add(aimHeadMesh);
 
     // Selected player power gauge ring
     const pRingGeo = new THREE.RingGeometry(23, 29, 36);
     pRingGeo.rotateX(-Math.PI / 2);
     const pRingMat = new THREE.MeshBasicMaterial({
-      color: 0x22c55e,
+      color: 0xffffff,
       side: THREE.DoubleSide,
       transparent: true,
+      toneMapped: false,
       opacity: 0.92,
     });
     const aimPowerRing = new THREE.Mesh(pRingGeo, pRingMat);
@@ -2312,7 +2351,7 @@ export class Pitch3DSceneController {
     const dotGeo = new THREE.SphereGeometry(3.2, 10, 10);
     for (let i = 0; i < 14; i++) {
       const mat = new THREE.MeshBasicMaterial({
-        color: 0x22c55e,
+        color: 0xffffff,
         transparent: true,
         opacity: 1 - i / 16,
       });
@@ -2783,6 +2822,8 @@ export class Pitch3DSceneController {
 
       const wx = toWorldX(d.x);
       const wz = toWorldZ(d.y);
+      const stepX = wx - rig.root.position.x;
+      const sideSpeed = Math.abs(stepX) < 12 ? Math.abs(stepX) / safeDt : 0;
       rig.root.position.set(wx, 0, wz);
 
       const speed = Math.hypot(d.vx, d.vy);
@@ -2846,8 +2887,12 @@ export class Pitch3DSceneController {
       let rightLegX = 0;
       let leftArmX = 0;
       let rightArmX = 0;
-      let leftArmZ = 0.15;
-      let rightArmZ = -0.15;
+      let leftKneeX = 0.12;
+      let rightKneeX = 0.12;
+      let elbowX = -0.27;
+      let stance = 0.05;
+      let leftArmZ = -0.15;
+      let rightArmZ = 0.15;
       let headPitch = 0;
 
       if (anim === 'dive_left' || anim === 'dive_right') {
@@ -2873,27 +2918,23 @@ export class Pitch3DSceneController {
         rightArmX = -1.75 * saveArc;
         leftArmZ = 0.32;
         rightArmZ = -0.32;
-      } else if (anim === 'run' || speed > 10) {
-        rig.runCycle += safeDt * (8 + Math.min(18, speed * 0.045));
-        const swing = Math.sin(rig.runCycle) * Math.min(0.95, 0.35 + speed * 0.002);
-        leftLegX = swing;
-        rightLegX = -swing;
-        leftArmX = -swing * 0.8;
-        rightArmX = swing * 0.8;
-        bodyPitch = 0.16; // Forward sprint lean
-        bodyY = Math.abs(Math.cos(rig.runCycle)) * 2.2;
       } else if (anim === 'kick') {
         const t = (d.animTimer ?? 0.25) / 0.48;
         rightLegX = -Math.sin(t * Math.PI) * 1.35; // High follow-through kick
-        leftLegX = 0.35;
+        rightKneeX = 0.48 * t;
+        leftKneeX = 0.35;
+        leftLegX = -0.16;
+        bodyRoll = 0.12;
+        elbowX = -0.65;
         leftArmX = -0.75;
         rightArmX = 0.55;
         bodyPitch = -0.18;
       } else if (anim === 'pass') {
         const t = (d.animTimer ?? 0.2) / 0.35;
         rightLegX = -Math.sin(t * Math.PI) * 0.85;
-        leftArmZ = 0.35;
-        rightArmZ = -0.35;
+        leftArmZ = -0.35;
+        rightArmZ = 0.35;
+        rightKneeX = 0.32 * t;
       } else if (anim === 'tackle') {
         rightLegX = -1.15;
         leftLegX = 0.55;
@@ -2921,18 +2962,60 @@ export class Pitch3DSceneController {
         bodyY = -1.5;
         leftArmZ = 0.06;
         rightArmZ = -0.06;
+      } else if (speed > 10 || anim === 'run') {
+        const pace = Math.min(1, speed / 320);
+        rig.runCycle += safeDt * (8 + 13 * pace);
+        const stride = Math.sin(rig.runCycle);
+        const swing = stride * (0.32 + 0.48 * pace);
+        const recovery = Math.cos(rig.runCycle);
+        leftKneeX = 0.18 + Math.max(0, -recovery) * (0.46 + pace);
+        rightKneeX = 0.18 + Math.max(0, recovery) * (0.46 + pace);
+        leftLegX = swing - leftKneeX * 0.48;
+        rightLegX = -swing - rightKneeX * 0.48;
+        leftArmX = 0.28 - swing * 0.85;
+        rightArmX = 0.28 + swing * 0.85;
+        elbowX = -0.72 - 0.58 * pace;
+        bodyPitch = 0.08 + pace * 0.14;
+        headPitch = -bodyPitch * 0.65;
+        bodyRoll = stride * 0.04;
+        bodyY = (1 - Math.abs(stride)) * (0.55 + pace);
+      } else if (rig.roleId === 1) {
+        // Keep eyes on the ball during lateral goal-line footwork.
+        const pace = Math.min(1, sideSpeed / 85);
+        rig.runCycle += safeDt * (3 + 12 * pace);
+        const shuffle = Math.sin(rig.runCycle) * pace;
+        stance = 0.22 + Math.abs(shuffle) * 0.14;
+        leftKneeX = 0.62 + Math.max(0, shuffle) * 0.56;
+        rightKneeX = 0.62 + Math.max(0, -shuffle) * 0.56;
+        leftLegX = -leftKneeX * 0.6;
+        rightLegX = -rightKneeX * 0.6;
+        leftArmZ = -0.69;
+        rightArmZ = 0.69;
+        elbowX = -0.85;
+        bodyPitch = 0.14;
+        headPitch = -0.15;
+        bodyY = -0.9 + Math.abs(shuffle) * 0.55;
+        bodyRoll = -shuffle * 0.055;
       } else {
-        // Idle breathing & readiness sway
         const breath = Math.sin(this.elapsedTime * 3.2 + i * 0.7);
-        bodyY = breath * 0.45;
-        leftArmZ = 0.16 + breath * 0.04;
-        rightArmZ = -0.16 - breath * 0.04;
+        bodyY = breath * 0.25;
+        bodyRoll = breath * 0.025;
+        leftLegX = -0.12;
+        rightLegX = -0.04;
+        leftArmZ = -0.17 - breath * 0.04;
+        rightArmZ = -leftArmZ;
       }
 
       // Smoothly damp limbs and torso back toward target pose (returns keeper to upright idle after dive)
-      const damp = Math.min(1, safeDt * 14);
+      const damp = 1 - Math.exp(-safeDt * 21);
+      rig.leftKnee.rotation.x += (leftKneeX - rig.leftKnee.rotation.x) * damp;
+      rig.rightKnee.rotation.x += (rightKneeX - rig.rightKnee.rotation.x) * damp;
+      rig.leftElbow.rotation.x += (elbowX - rig.leftElbow.rotation.x) * damp;
+      rig.rightElbow.rotation.x += (elbowX - rig.rightElbow.rotation.x) * damp;
+      rig.leftLegPivot.rotation.z += (-stance - rig.leftLegPivot.rotation.z) * damp;
+      rig.rightLegPivot.rotation.z += (stance - rig.rightLegPivot.rotation.z) * damp;
       rig.bodyPivot.position.x += (bodyX - rig.bodyPivot.position.x) * damp;
-      rig.bodyPivot.position.y += (bodyY - rig.bodyPivot.position.y) * damp;
+      rig.bodyPivot.position.y += (1.9 + bodyY - rig.bodyPivot.position.y) * damp;
       rig.bodyPivot.rotation.x += (bodyPitch - rig.bodyPivot.rotation.x) * damp;
       rig.bodyPivot.rotation.z += (bodyRoll - rig.bodyPivot.rotation.z) * damp;
       rig.leftLegPivot.rotation.x += (leftLegX - rig.leftLegPivot.rotation.x) * damp;
@@ -3222,23 +3305,16 @@ export class Pitch3DSceneController {
           (aimState.isDragging
             ? aimState.powerRatio * 0.42
             : Math.sin(this.elapsedTime * 5) * 0.06);
-        this.aimPowerRing.scale.set(ringScale, ringScale, 1);
+        this.aimPowerRing.scale.set(ringScale, 1, ringScale);
 
         // High-contrast power color for both Player 1 (turn === 0) and Player 2 (turn === 1)
         // If dragging with pullDistance < 12px, show grey/dim Cancel Zone
         const isInCancelZone = aimState.isDragging && aimState.pullDistance < 12;
-        let activeColorHex = turn === 1 ? 0x22d3ee : 0x22c55e;
-        if (isInCancelZone) {
-          activeColorHex = 0x71717a; // Grey cancel zone
-        } else if (aimState.passTargetDiskIdx !== null) {
-          activeColorHex = 0x10b981;
-        } else if (aimState.powerRatio >= 0.75) {
-          activeColorHex = turn === 1 ? 0xf97316 : 0xef4444;
-        } else if (aimState.powerRatio >= 0.42) {
-          activeColorHex = 0xfacc15;
-        } else {
-          activeColorHex = turn === 1 ? 0x22d3ee : 0x22c55e;
-        }
+        const activeColorHex = isInCancelZone ? 0x9ca3af
+          : aimState.passTargetDiskIdx !== null ? 0xff70ee
+          : aimState.powerRatio >= 0.75 ? 0xff713d
+          : aimState.powerRatio >= 0.42 ? 0xffe23a
+          : 0xffffff;
 
         const pMat = this.aimPowerRing.material as THREE.MeshBasicMaterial;
         pMat.color.setHex(activeColorHex);
@@ -3265,8 +3341,8 @@ export class Pitch3DSceneController {
 
           // Bold 3D Shadow Ribbon underneath
           this.aimShadowMesh.visible = true;
-          this.aimShadowMesh.position.set(midX + 1.5, 0.75, midZ + 1.5);
-          this.aimShadowMesh.rotation.set(-Math.PI / 2, 0, -yaw);
+          this.aimShadowMesh.position.set(midX, 0.8, midZ);
+          this.aimShadowMesh.rotation.set(-Math.PI / 2, yaw, 0, 'YXZ');
           this.aimShadowMesh.scale.set(1 + aimState.powerRatio * 0.35, arrowLen, 1);
 
           // Bold 3D Arrow Shaft
@@ -3275,7 +3351,7 @@ export class Pitch3DSceneController {
           shaftMat.color.setHex(activeColorHex);
           shaftMat.opacity = isInCancelZone ? 0.42 : 0.96;
           this.aimShaftMesh.position.set(midX, 1.55, midZ);
-          this.aimShaftMesh.rotation.set(-Math.PI / 2, 0, -yaw);
+          this.aimShaftMesh.rotation.set(-Math.PI / 2, yaw, 0, 'YXZ');
           this.aimShaftMesh.scale.set(1 + aimState.powerRatio * 0.35, arrowLen, 1);
 
           // Bold 3D Arrow Head
@@ -3294,7 +3370,7 @@ export class Pitch3DSceneController {
             this.aimPassRing.visible = true;
             this.aimPassRing.position.set(toWorldX(tm.x), 0.98, toWorldZ(tm.y));
             const passPulse = 1.08 + Math.sin(this.elapsedTime * 10) * 0.16;
-            this.aimPassRing.scale.set(passPulse, passPulse, 1);
+            this.aimPassRing.scale.set(passPulse, 1, passPulse);
           }
 
           // Animated Trajectory dots (including wall-bounce points) for both Player 1 and Player 2
@@ -3325,7 +3401,7 @@ export class Pitch3DSceneController {
                 const dotWave = 0.95 + 0.28 * Math.sin(this.elapsedTime * 14 - i * 0.55);
                 dot.scale.setScalar(dotWave);
                 (dot.material as THREE.MeshBasicMaterial).color.setHex(
-                  aimState.passTargetDiskIdx !== null ? 0x10b981 : 0x38bdf8
+                  aimState.passTargetDiskIdx !== null ? 0xff70ee : 0xffffff
                 );
               }
             }

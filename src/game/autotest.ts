@@ -35,6 +35,7 @@ import {
   TurnMode,
   areDisksMoving,
   calculateShotPower,
+  kickControlledBall,
   calculateTrajectoryForecast,
   canPlayerControlBall,
   checkAndClearGoalkeeperStuckBall,
@@ -463,23 +464,24 @@ export function computeAIDecision(
   }
 
   const impulse = calculateShotPower(pullDist, role.id, playerDisk.y, activeTeam);
-  const aimVx = dirX * impulse;
-  const aimVy = dirY * impulse;
+  const direct = turnMode === 'PASS_RECEIVER_ONLY' && shooterInInteractionRadius;
+  const aimVx = (direct ? uBTx : dirX) * impulse;
+  const aimVy = (direct ? uBTy : dirY) * impulse;
 
   const speed = Math.hypot(aimVx, aimVy);
   const powerRatio = Math.min(1, speed / 850);
   const angle = Math.atan2(aimVy, aimVx);
 
   const trajPoints = calculateTrajectoryForecast(
-    playerDisk.x,
-    playerDisk.y,
+    direct ? ball.x : playerDisk.x,
+    direct ? ball.y : playerDisk.y,
     aimVx,
     aimVy,
-    playerDisk.r,
+    direct ? ball.r : playerDisk.r,
     10,
     0.026,
     0,
-    false
+    direct
   );
 
   return {
@@ -746,21 +748,6 @@ export function simulateSingleMatchForTest(
           const targetTeammateDisk = disks[decision.targetTeammateIdx];
           const kickOriginX = ball.x;
           const kickOriginY = ball.y;
-          const toTmFromShooterX = targetTeammateDisk.x - shooterDisk.x;
-          const toTmFromShooterY = targetTeammateDisk.y - shooterDisk.y;
-          const distShooterToTm = Math.hypot(toTmFromShooterX, toTmFromShooterY) || 1;
-          const shooterToTmDirX = toTmFromShooterX / distShooterToTm;
-          const shooterToTmDirY = toTmFromShooterY / distShooterToTm;
-
-          const dxSB = ball.x - shooterDisk.x;
-          const dySB = ball.y - shooterDisk.y;
-          const projSB = dxSB * shooterToTmDirX + dySB * shooterToTmDirY;
-          if (projSB < shooterDisk.r + ball.r) {
-            const placeDist = shooterDisk.r + ball.r + 2;
-            ball.x = shooterDisk.x + shooterToTmDirX * placeDist;
-            ball.y = shooterDisk.y + shooterToTmDirY * placeDist;
-          }
-
           const toTmX = targetTeammateDisk.x - ball.x;
           const toTmY = targetTeammateDisk.y - ball.y;
           const distBallToTm = Math.hypot(toTmX, toTmY) || 1;
@@ -782,11 +769,8 @@ export function simulateSingleMatchForTest(
             extraShotAlreadyGranted: extraShotGrantedThisTurn,
           };
 
-          shooterDisk.vx = passDirX * 30;
-          shooterDisk.vy = passDirY * 30;
           const passSpeed = Math.min(620, distBallToTm * 1.85 + 140);
-          ball.vx = passDirX * passSpeed;
-          ball.vy = passDirY * passSpeed;
+          kickControlledBall(shooterDisk, ball, activeShotContext, passSpeed);
         } else {
           activeShotContext = {
             shotTeam: turn,
@@ -803,8 +787,12 @@ export function simulateSingleMatchForTest(
             extraShotAlreadyGranted: extraShotGrantedThisTurn,
           };
 
-          shooterDisk.vx = decision.vx;
-          shooterDisk.vy = decision.vy;
+          if (turnMode === 'PASS_RECEIVER_ONLY' && shooterInRadius) {
+            kickControlledBall(shooterDisk, ball, activeShotContext, speed);
+          } else {
+            shooterDisk.vx = decision.vx;
+            shooterDisk.vy = decision.vy;
+          }
         }
 
         remainingActionsInTurn--; // Decrement to 0

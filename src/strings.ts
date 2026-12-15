@@ -104,7 +104,7 @@ export const STRINGS = {
       },
       champion_all_difficulties: {
         title: 'Tüm Zorluklarda Şampiyon',
-        desc: 'Kolay, Normal ve Zor zorluk seviyelerinin tamamında Dünya Şampiyonu ol.',
+        desc: 'Kolay, Orta ve Zor seviyelerinin her birinde Dünya Şampiyonu ol.',
       },
     },
     winStreakLabel: 'En İyi Seri',
@@ -125,7 +125,7 @@ export const STRINGS = {
   },
   tournamentSetup: {
     modalTitle: '🏆 Turnuva Kurulumu',
-    modalSubtitle: 'Turnuvaya katılacak takım sayısını, sahadaki oyuncu sayısını ve maç süresini belirle.',
+    modalSubtitle: 'Zorluk ve maç süresi turnuva boyunca sabit kalır.',
     teamCountLabel: 'Kaç Takım Katılsın?',
     teamCount8: '8 Takım (Eleme Usulü Çeyrek Final)',
     teamCount16: '16 Takım (4 Grup · Çeyrek Final)',

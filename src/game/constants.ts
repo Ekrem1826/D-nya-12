@@ -213,8 +213,7 @@ export interface TacticalFormation {
   description: string;
   icon: string;
   style: 'balanced' | 'offensive' | 'defensive' | 'wings' | 'possession';
-  // 8 coordinates for players [0..7] relative to (PITCH_LEFT, PITCH_TOP)
-  // Pitch width = 400, height = 680
+  // One point per player relative to (PITCH_LEFT, PITCH_TOP), goalkeeper first.
   positions: [number, number][];
 }
 
@@ -722,7 +721,7 @@ export const TEAMS_DATA: Team[] = [
   { id: 31, n: 'Katar', f: '🇶🇦', r: 66, c: '#881337', c2: '#eab308', awayC: '#0f172a', awayC2: '#fbbf24', preferredFormationId: 'catenaccio' },
 ];
 
-export const DIFFICULTY_NAMES = ['Kolay', 'Normal', 'Zor'];
+export const DIFFICULTY_NAMES = ['Kolay', 'Orta', 'Zor'];
 export const ROUND_NAMES: Record<number, string> = {
   8: 'Son 16',
   4: 'Çeyrek Final',

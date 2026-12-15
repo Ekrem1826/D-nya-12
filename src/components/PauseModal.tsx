@@ -165,29 +165,31 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Match Duration Selector */}
-          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
-            <div className="flex items-center gap-2 mb-2">
-              <Clock className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-bold text-slate-200">
-                Maç süresi · Sonraki maçta veya yeniden başlatınca
-              </span>
+          {standalone && (
+            <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
+              <div className="flex items-center gap-2 mb-2">
+                <Clock className="w-4 h-4 text-amber-400" />
+                <span className="text-xs font-bold text-slate-200">
+                  Maç süresi · Sonraki maçta veya yeniden başlatınca
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => (
+                  <button
+                    key={mins}
+                    onClick={() => onUpdateSettings({ matchDurationMinutes: mins })}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
+                      (settings.matchDurationMinutes || 3) === mins
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {mins} dk
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => (
-                <button
-                  key={mins}
-                  onClick={() => onUpdateSettings({ matchDurationMinutes: mins })}
-                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
-                    (settings.matchDurationMinutes || 3) === mins
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {mins} dk
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
 
           {/* Camera Mode Selector */}
           <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
@@ -224,27 +226,29 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           </div>
 
           {/* Difficulty Selector */}
-          <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
-            <div className="flex items-center gap-2 mb-2">
-              <Gauge className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-bold text-slate-200">Bot zorluğu</span>
+          {standalone && (
+            <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">
+              <div className="flex items-center gap-2 mb-2">
+                <Gauge className="w-4 h-4 text-amber-400" />
+                <span className="text-xs font-bold text-slate-200">Bot zorluğu</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[0, 1, 2].map((diffIdx) => (
+                  <button
+                    key={diffIdx}
+                    onClick={() => onUpdateSettings({ difficulty: diffIdx })}
+                    className={`py-2 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
+                      settings.difficulty === diffIdx
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {DIFFICULTY_NAMES[diffIdx]}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="grid grid-cols-3 gap-1.5">
-              {[0, 1, 2].map((diffIdx) => (
-                <button
-                  key={diffIdx}
-                  onClick={() => onUpdateSettings({ difficulty: diffIdx })}
-                  className={`py-2 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer border ${
-                    settings.difficulty === diffIdx
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-300 shadow-sm'
-                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {DIFFICULTY_NAMES[diffIdx]}
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
 
           {/* Stadium Time Selector */}
           <div className="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5">

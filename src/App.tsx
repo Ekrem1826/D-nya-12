@@ -7,11 +7,14 @@ import {
   PITCH_WIDTH,
   PITCH_HEIGHT,
   getFormationsForTeamSize,
+  getRolesForTeamSize,
   getFictionalPlayerName,
 } from './game/constants';
 import { PitchCanvas, MatchStats } from './components/PitchCanvas';
 import { Home, HomePanel } from './components/Home';
 import { TeamPicker } from './components/TeamPicker';
+import { FormationEditor } from './components/FormationEditor';
+import { customFormation, Positions } from './game/formation';
 import { QuickMatchModal } from './components/QuickMatchModal';
 import { TeamFlag } from './components/TeamFlag';
 import {
@@ -227,6 +230,7 @@ const LEGACY_TOURNAMENT_STORAGE_KEYS = [
 interface SavedTournamentState {
   myTeamId: number;
   myFormationIdx: number;
+  customPositions?: Positions;
   stageType: 'group' | 'knockout';
   groupDay: number;
   groupTeamsIds: number[];
@@ -280,9 +284,181 @@ interface SavedTournamentState {
   topScorers?: TopScorerEntry[];
 }
 
+function TournamentSetup({ team: pendingTeamForSetup, onClose, onStart }: {
+  team: Team;
+  onClose: () => void;
+  onStart: (team: Team, count: 8 | 16 | 32, size: TeamSizeOption, duration: MatchDurationMinutesOption,
+    difficulty: number, presetIndex: number, positions: Positions | null) => void;
+}) {
+  // Draft changes do not modify a saved tournament until Start is pressed.
+  const [defaults] = useState(loadSettings);
+  const [playersPerTeam, setPlayersPerTeam] = useState(defaults.playersPerTeam);
+  const [tournamentTeamCount, setTournamentTeamCount] = useState(defaults.tournamentTeamCount);
+  const [matchDurationMinutes, setMatchDurationMinutes] = useState(defaults.matchDurationMinutes);
+  const [difficulty, setDifficulty] = useState(defaults.difficulty);
+  const presets = getFormationsForTeamSize(playersPerTeam);
+  const [presetIndex, setPresetIndex] = useState(() =>
+    Math.max(0, presets.findIndex(f => f.id === pendingTeamForSetup.preferredFormationId)));
+  const [positions, setPositions] = useState<Positions | null>(null);
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Turnuva ayarları" className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4">
+      <div className="w-full max-w-md max-h-[96dvh] scrollable-view bg-zinc-900 border-2 border-amber-400 rounded-3xl p-4 sm:p-5 text-white shadow-2xl">
+        <div className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-widest text-amber-400 mb-1">
+          <TeamFlag flag={pendingTeamForSetup.f} className="w-5 h-3.5" />
+          <span>{pendingTeamForSetup.n} SEÇİLDİ</span>
+        </div>
+        <h3 className="text-2xl font-black mb-1">{STRINGS.tournamentSetup.modalTitle}</h3>
+        <p className="text-xs text-zinc-400 mb-4">{STRINGS.tournamentSetup.modalSubtitle}</p>
+
+        {/* Question 1: Kaç takım katılsın? (8 / 16 / 32) */}
+        <div className="mb-4">
+          <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
+            1. {STRINGS.tournamentSetup.teamCountLabel}
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {([8, 16, 32] as const).map((cnt) => {
+              const active = tournamentTeamCount === cnt;
+              const desc =
+                cnt === 8
+                  ? STRINGS.tournamentSetup.teamCount8
+                  : cnt === 16
+                  ? STRINGS.tournamentSetup.teamCount16
+                  : STRINGS.tournamentSetup.teamCount32;
+              return (
+                <button
+                  key={cnt}
+                  onClick={() => setTournamentTeamCount(cnt)}
+                  className={`p-3 rounded-2xl border text-center transition-all cursor-pointer ${
+                    active
+                      ? 'bg-amber-500/20 border-amber-400 text-white shadow-lg'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="text-lg font-black text-amber-400">{cnt} Takım</div>
+                  <div className="text-[10px] font-semibold mt-0.5 leading-tight">{desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Question 2: Takım başına kaç kişi olsun? (5 / 6 / 7 / 8) */}
+        <div className="mb-4">
+          <div className="text-xs font-black uppercase tracking-wider text-emerald-300 mb-2">
+            2. {STRINGS.tournamentSetup.playersPerTeamLabel}
+          </div>
+          <div className="grid grid-cols-4 gap-2">
+            {([5, 6, 7, 8] as const).map((pCount) => {
+              const active = playersPerTeam === pCount;
+              return (
+                <button
+                  key={pCount}
+                  onClick={() => { if (!active) { setPlayersPerTeam(pCount); setPositions(null); } }}
+                  className={`p-2.5 rounded-2xl border text-center transition-all cursor-pointer ${
+                    active
+                      ? 'bg-emerald-500/20 border-emerald-400 text-white shadow-lg'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="text-base font-black text-emerald-400">{pCount} Kişi</div>
+                  <div className="text-[9px] font-semibold mt-0.5 leading-tight">
+                    1 KL + {pCount - 1} Saha
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Question 3: Maç Süresi (Dakika) (3 / 5 / 7 / 10) */}
+        <div className="mb-5">
+          <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
+            3. {STRINGS.tournamentSetup.matchDurationLabel}
+          </div>
+          <div className="grid grid-cols-4 gap-2">
+            {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => {
+              const active = matchDurationMinutes === mins;
+              return (
+                <button
+                  key={mins}
+                  onClick={() => setMatchDurationMinutes(mins)}
+                  className={`p-2.5 rounded-2xl border text-center transition-all cursor-pointer ${
+                    active
+                      ? 'bg-amber-500/20 border-amber-400 text-white shadow-lg'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="text-base font-black text-amber-400">{mins} dk</div>
+                  <div className="text-[9px] font-semibold mt-0.5 leading-tight">
+                    {mins * 60} sn
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-zinc-800/80">
+          <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
+            4. Zorluk
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {[0, 1, 2].map((dIdx) => {
+              const active = difficulty === dIdx;
+              return (
+                <button
+                  key={dIdx}
+                  onClick={() => setDifficulty(dIdx)}
+                  className={`py-2 px-2 rounded-xl border text-center transition-all cursor-pointer ${
+                    active
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-300 font-black shadow'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700 font-bold'
+                  }`}
+                >
+                  <div className="text-xs">{DIFFICULTY_NAMES[dIdx]}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <FormationEditor key={playersPerTeam} team={pendingTeamForSetup} presets={presets}
+          presetIndex={presetIndex} custom={positions}
+          onChange={(index, points) => { setPresetIndex(index); setPositions(points); }} />
+        <div className="mt-5 flex gap-2">
+          <button
+            onClick={onClose}
+            className="px-4 py-3.5 rounded-2xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold cursor-pointer"
+          >
+            {STRINGS.tournamentSetup.cancelBtn}
+          </button>
+          <button
+            onClick={() =>
+              onStart(
+                pendingTeamForSetup,
+                tournamentTeamCount,
+                playersPerTeam,
+                matchDurationMinutes,
+                difficulty,
+                presetIndex,
+                positions
+              )
+            }
+            className="flex-1 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-400 hover:brightness-110 text-zinc-950 font-black text-sm shadow-lg cursor-pointer"
+          >
+            {STRINGS.tournamentSetup.confirmStartBtn}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   const [view, setView] = useState<ScreenView>('title');
   const [myTeam, setMyTeam] = useState<Team>(TEAMS_DATA[0]);
+  const [customPositions, setCustomPositions] = useState<Positions>();
   const [myFormationIdx, setMyFormationIdx] = useState<number>(0);
 
   // Tournament Config State (B.5 & B.6)
@@ -354,10 +530,11 @@ export function App() {
   const [difficulty, setDifficulty] = useState<number>(() => loadSettings().difficulty);
   const [hasSavedTournament, setHasSavedTournament] = useState<boolean>(false);
 
-  const activeFormations = useMemo(
-    () => getFormationsForTeamSize(playersPerTeam),
-    [playersPerTeam]
-  );
+  const presets = useMemo(() => getFormationsForTeamSize(playersPerTeam), [playersPerTeam]);
+  const activeFormations = useMemo(() => {
+    const custom = customFormation(customPositions, playersPerTeam);
+    return custom ? [...presets, custom] : presets;
+  }, [playersPerTeam, presets, customPositions]);
   const knockoutLabels = useMemo(
     () => getKnockoutStageLabels(tournamentTeamCount),
     [tournamentTeamCount]
@@ -365,22 +542,12 @@ export function App() {
 
   // Match settings apply to the next kickoff. The running timer is owned by PitchCanvas.
   useEffect(() => {
-    if (view !== 'match') return;
+    if (view !== 'match' || !isExhibition) return;
     return subscribeSettings(next => {
       setDifficulty(next.difficulty);
       setMatchDurationMinutes(next.matchDurationMinutes);
     });
-  }, [view]);
-
-  const handleDifficultyChange = (newDiff: number) => {
-    setDifficulty(newDiff);
-    saveSettings({ difficulty: newDiff });
-  };
-
-  const handleMatchDurationChange = (mins: MatchDurationMinutesOption) => {
-    setMatchDurationMinutes(mins);
-    saveSettings({ matchDurationMinutes: mins });
-  };
+  }, [view, isExhibition]);
 
   const toggleFullscreen = async () => {
     try {
@@ -563,6 +730,7 @@ export function App() {
       const payload: SavedTournamentState = {
         myTeamId: myTeam.id,
         myFormationIdx,
+        customPositions,
         stageType,
         groupDay,
         groupTeamsIds: groupTeams.map((t) => t.id),
@@ -625,6 +793,7 @@ export function App() {
   }, [
     myTeam,
     myFormationIdx,
+    customPositions,
     stageType,
     groupDay,
     groupTeams,
@@ -730,10 +899,12 @@ export function App() {
           : loadSettings().matchDurationMinutes || 3;
 
       const forms = getFormationsForTeamSize(validPlayersPerTeam);
+      const custom = customFormation(data.customPositions, validPlayersPerTeam);
+      setCustomPositions(custom?.positions);
       const safeFormationIdx =
-        typeof data.myFormationIdx === 'number' &&
+        typeof data.myFormationIdx === 'number' && Number.isInteger(data.myFormationIdx) &&
         data.myFormationIdx >= 0 &&
-        data.myFormationIdx < forms.length
+        data.myFormationIdx < forms.length + (custom ? 1 : 0)
           ? data.myFormationIdx
           : 0;
 
@@ -888,13 +1059,14 @@ export function App() {
       setRoundsHistory(resolvedRoundsHistory);
       setPassMode(typeof data.passMode === 'boolean' ? data.passMode : true);
       setShowTrajectory(typeof data.showTrajectory === 'boolean' ? data.showTrajectory : true);
-      if (typeof data.difficulty === 'number' && data.difficulty >= 0 && data.difficulty <= 2) {
-        handleDifficultyChange(Math.round(data.difficulty));
-      }
+      const savedDifficulty = typeof data.difficulty === 'number' && data.difficulty >= 0 && data.difficulty <= 2
+        ? Math.round(data.difficulty) : loadSettings().difficulty;
+      setDifficulty(savedDifficulty);
       setPlayersPerTeam(validPlayersPerTeam);
       setTournamentTeamCount(validTeamCount);
       setMatchDurationMinutes(validMatchDuration);
       saveSettings({
+        difficulty: savedDifficulty,
         playersPerTeam: validPlayersPerTeam,
         tournamentTeamCount: validTeamCount,
         matchDurationMinutes: validMatchDuration,
@@ -973,12 +1145,17 @@ export function App() {
     selectedTeam: Team,
     chosenTeamCount: 8 | 16 | 32,
     chosenPlayersPerTeam: 5 | 6 | 7 | 8,
-    chosenMatchDuration: MatchDurationMinutesOption = matchDurationMinutes
+    chosenMatchDuration: MatchDurationMinutesOption,
+    chosenDifficulty: number,
+    presetIndex: number,
+    positions: Positions | null
   ) => {
     setPlayersPerTeam(chosenPlayersPerTeam);
     setTournamentTeamCount(chosenTeamCount);
     setMatchDurationMinutes(chosenMatchDuration);
+    setDifficulty(chosenDifficulty);
     saveSettings({
+      difficulty: chosenDifficulty,
       playersPerTeam: chosenPlayersPerTeam,
       tournamentTeamCount: chosenTeamCount,
       matchDurationMinutes: chosenMatchDuration,
@@ -986,8 +1163,9 @@ export function App() {
 
     setMyTeam(selectedTeam);
     const forms = getFormationsForTeamSize(chosenPlayersPerTeam);
-    const prefFormIdx = forms.findIndex((f) => f.id === selectedTeam.preferredFormationId);
-    setMyFormationIdx(prefFormIdx >= 0 ? prefFormIdx : 0);
+    const custom = customFormation(positions, chosenPlayersPerTeam);
+    setCustomPositions(custom?.positions);
+    setMyFormationIdx(custom ? forms.length : presetIndex);
     setEliminatedMessage(null);
     setIsTwoPlayerMatch(false);
     setPendingTeamForSetup(null);
@@ -1052,6 +1230,7 @@ export function App() {
     const awayTeam = TEAMS_DATA[awayTeamId] || TEAMS_DATA[1];
     const chosenSize = (teamSize ?? playersPerTeam ?? 8) as 5 | 6 | 7 | 8;
     const activeDuration = (chosenDuration ?? matchDurationMinutes ?? 3) as MatchDurationMinutesOption;
+    setCustomPositions(undefined);
     setPlayersPerTeam(chosenSize);
     setMatchDurationMinutes(activeDuration);
     saveSettings({
@@ -1121,9 +1300,9 @@ export function App() {
   const launchNextMatch = () => {
     const opp = getNextOpponent();
     setCurrentOpp(opp);
-    const oppPrefIdx = activeFormations.findIndex((f) => f.id === opp.preferredFormationId);
+    const oppPrefIdx = presets.findIndex((f) => f.id === opp.preferredFormationId);
     setOppFormationIdx(
-      oppPrefIdx >= 0 ? oppPrefIdx : Math.floor(Math.random() * activeFormations.length)
+      oppPrefIdx >= 0 ? oppPrefIdx : Math.floor(Math.random() * presets.length)
     );
     setIsTwoPlayerMatch(false);
     setIsFreeKickMode(false);
@@ -1695,134 +1874,6 @@ export function App() {
     );
   };
 
-  // Pre-Tournament Setup Modal (B.6: Kaç takım? & Takım başına kaç oyuncu?)
-  const renderPreTournamentSetupModal = () => {
-    if (!pendingTeamForSetup) return null;
-    return (
-      <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto touch-pan-y">
-        <div role="dialog" aria-modal="true" aria-label="Turnuva ayarları" className="w-full max-w-md max-h-[90dvh] scrollable-view bg-zinc-900 border-2 border-amber-400 rounded-3xl p-5 text-white shadow-2xl">
-          <div className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-widest text-amber-400 mb-1">
-            <TeamFlag flag={pendingTeamForSetup.f} className="w-5 h-3.5" />
-            <span>{pendingTeamForSetup.n} SEÇİLDİ</span>
-          </div>
-          <h3 className="text-2xl font-black mb-1">{STRINGS.tournamentSetup.modalTitle}</h3>
-          <p className="text-xs text-zinc-400 mb-4">{STRINGS.tournamentSetup.modalSubtitle}</p>
-
-          {hasSavedTournament && <p role="note" className="text-xs mb-4 text-amber-200">Başladığında yeni turnuva mevcut kaydın yerini alacak.</p>}
-          {/* Question 1: Kaç takım katılsın? (8 / 16 / 32) */}
-          <div className="mb-4">
-            <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
-              1. {STRINGS.tournamentSetup.teamCountLabel}
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {([8, 16, 32] as const).map((cnt) => {
-                const active = tournamentTeamCount === cnt;
-                const desc =
-                  cnt === 8
-                    ? STRINGS.tournamentSetup.teamCount8
-                    : cnt === 16
-                    ? STRINGS.tournamentSetup.teamCount16
-                    : STRINGS.tournamentSetup.teamCount32;
-                return (
-                  <button
-                    key={cnt}
-                    onClick={() => setTournamentTeamCount(cnt)}
-                    className={`p-3 rounded-2xl border text-center transition-all cursor-pointer ${
-                      active
-                        ? 'bg-amber-500/20 border-amber-400 text-white shadow-lg'
-                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
-                    }`}
-                  >
-                    <div className="text-lg font-black text-amber-400">{cnt} Takım</div>
-                    <div className="text-[10px] font-semibold mt-0.5 leading-tight">{desc}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Question 2: Takım başına kaç kişi olsun? (5 / 6 / 7 / 8) */}
-          <div className="mb-4">
-            <div className="text-xs font-black uppercase tracking-wider text-emerald-300 mb-2">
-              2. {STRINGS.tournamentSetup.playersPerTeamLabel}
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              {([5, 6, 7, 8] as const).map((pCount) => {
-                const active = playersPerTeam === pCount;
-                return (
-                  <button
-                    key={pCount}
-                    onClick={() => setPlayersPerTeam(pCount)}
-                    className={`p-2.5 rounded-2xl border text-center transition-all cursor-pointer ${
-                      active
-                        ? 'bg-emerald-500/20 border-emerald-400 text-white shadow-lg'
-                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
-                    }`}
-                  >
-                    <div className="text-base font-black text-emerald-400">{pCount} Kişi</div>
-                    <div className="text-[9px] font-semibold mt-0.5 leading-tight">
-                      1 KL + {pCount - 1} Saha
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Question 3: Maç Süresi (Dakika) (3 / 5 / 7 / 10) */}
-          <div className="mb-5">
-            <div className="text-xs font-black uppercase tracking-wider text-amber-300 mb-2">
-              3. {STRINGS.tournamentSetup.matchDurationLabel}
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              {MATCH_DURATION_MINUTES_OPTIONS.map((mins) => {
-                const active = matchDurationMinutes === mins;
-                return (
-                  <button
-                    key={mins}
-                    onClick={() => handleMatchDurationChange(mins)}
-                    className={`p-2.5 rounded-2xl border text-center transition-all cursor-pointer ${
-                      active
-                        ? 'bg-amber-500/20 border-amber-400 text-white shadow-lg'
-                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-700'
-                    }`}
-                  >
-                    <div className="text-base font-black text-amber-400">{mins} dk</div>
-                    <div className="text-[9px] font-semibold mt-0.5 leading-tight">
-                      {mins * 60} sn
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="flex gap-2">
-            <button
-              onClick={() => setPendingTeamForSetup(null)}
-              className="px-4 py-3.5 rounded-2xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold cursor-pointer"
-            >
-              {STRINGS.tournamentSetup.cancelBtn}
-            </button>
-            <button
-              onClick={() =>
-                startTournamentWithSetup(
-                  pendingTeamForSetup,
-                  tournamentTeamCount,
-                  playersPerTeam,
-                  matchDurationMinutes
-                )
-              }
-              className="flex-1 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-yellow-400 hover:brightness-110 text-zinc-950 font-black text-sm shadow-lg cursor-pointer"
-            >
-              {STRINGS.tournamentSetup.confirmStartBtn}
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  };
-
   if (view === 'title') {
     return <>
       <Home
@@ -1857,7 +1908,8 @@ export function App() {
   if (view === 'select') {
     return <>
       <TeamPicker onBack={() => setView('title')} onSelect={setPendingTeamForSetup}/>
-      {renderPreTournamentSetupModal()}
+      {pendingTeamForSetup && <TournamentSetup team={pendingTeamForSetup}
+        onClose={() => setPendingTeamForSetup(null)} onStart={startTournamentWithSetup} />}
     </>;
   }
 
@@ -1935,7 +1987,7 @@ export function App() {
                     }}
                     className="absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full border-2 flex items-center justify-center text-[10px] font-black text-white shadow-lg"
                   >
-                    {idx === 0 ? 'KL' : idx}
+                    {idx === 0 ? 'KL' : getRolesForTeamSize(playersPerTeam)[idx].number}
                   </div>
                 );
               })}
@@ -2062,7 +2114,8 @@ export function App() {
           myTeam={myTeam}
           oppTeam={currentOpp}
           myFormation={activeFormations[myFormationIdx] || activeFormations[0]}
-          oppFormation={activeFormations[oppFormationIdx] || activeFormations[0]}
+          availableFormations={activeFormations}
+          oppFormation={presets[oppFormationIdx] || presets[0]}
           roundLabel={roundLabel}
           isGroupStage={isExhibition || isFreeKickMode || stageType === 'group'}
           standalone={isExhibition || isFreeKickMode}
@@ -2202,7 +2255,7 @@ export function App() {
                 <span>{myTeam.n}</span>
               </h2>
               <div className="text-xs text-emerald-400 font-bold mt-0.5">
-                📋 {activeFormation.shortLabel} • ⏱️ {matchDurationMinutes} Dakika ({matchDurationMinutes * 60}s)
+                📋 {activeFormation.shortLabel} • 🔒 {DIFFICULTY_NAMES[difficulty]} · {matchDurationMinutes} dk
               </div>
             </div>
           </div>
@@ -2251,9 +2304,7 @@ export function App() {
             <div className="text-2xl font-black text-red-300">TURNUVADAN ELENDİNİZ</div>
             <p className="text-sm text-zinc-200">{eliminatedMessage}</p>
             <button
-              onClick={() =>
-                startTournamentWithSetup(myTeam, tournamentTeamCount, playersPerTeam)
-              }
+              onClick={() => { setView('select'); setPendingTeamForSetup(myTeam); }}
               className="px-6 py-3 bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black rounded-xl text-sm cursor-pointer"
             >
               TEKRAR DENE
@@ -2544,27 +2595,6 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Difficulty Selector in Hub */}
-                  <div className="pt-2.5 border-t border-zinc-800/80">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
-                      Maç Zorluğu
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {[0, 1, 2].map((dIdx) => (
-                        <button
-                          key={dIdx}
-                          onClick={() => handleDifficultyChange(dIdx)}
-                          className={`py-1.5 rounded-lg text-[11px] font-black border transition-all cursor-pointer ${
-                            difficulty === dIdx
-                              ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                              : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {DIFFICULTY_NAMES[dIdx]}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
                 </div>
               </div>
 

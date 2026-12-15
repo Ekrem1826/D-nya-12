@@ -5,7 +5,6 @@ import {
   SubstituteOption,
   ActiveAbilityId,
   getRolesForTeamSize,
-  getFormationsForTeamSize,
   getBenchSubOptionsForTeamSize,
   resolveMatchTeamKits,
   getFictionalPlayerName,
@@ -36,6 +35,8 @@ import {
   resetDisks,
   setupPenaltyKickDisks,
   physicsStep,
+  patrolKeeper,
+  kickControlledBall,
   areDisksMoving,
   calculateShotPower,
   calculateTrajectoryForecast,
@@ -84,13 +85,14 @@ interface PitchCanvasProps {
   myTeam: Team;
   oppTeam: Team;
   myFormation: TacticalFormation;
+  availableFormations: TacticalFormation[];
   oppFormation: TacticalFormation;
   roundLabel: string;
   isGroupStage?: boolean;
   standalone?: boolean;
   passMode?: boolean;
   showTrajectory?: boolean;
-  difficulty?: number; // 0: Kolay, 1: Normal, 2: Zor
+  difficulty?: number; // 0: Kolay, 1: Orta, 2: Zor
   playersPerTeam?: 5 | 6 | 7 | 8;
   matchDurationMinutes?: MatchDurationMinutesOption;
   isTwoPlayer?: boolean;
@@ -209,6 +211,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   myTeam,
   oppTeam,
   myFormation,
+  availableFormations: teamFormations,
   oppFormation,
   roundLabel,
   isGroupStage = false,
@@ -248,7 +251,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   isFreeKickModeRef.current = isFreeKickMode;
 
   const resolvedKits = useMemo(() => resolveMatchTeamKits(myTeam, oppTeam), [myTeam, oppTeam]);
-  const teamFormations = useMemo(() => getFormationsForTeamSize(teamSize), [teamSize]);
+
   const benchSubOptions = useMemo(() => getBenchSubOptionsForTeamSize(teamSize), [teamSize]);
 
   const [score, setScore] = useState<[number, number]>([0, 0]);
@@ -272,14 +275,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     'Oyuncu seçin veya sürükleyip nişan alın'
   );
   const [selectedPlayerIdx, setSelectedPlayerIdx] = useState<number>(teamSize - 1);
-  const [currentFormation, setCurrentFormation] = useState<TacticalFormation>(() => {
-    const forms = getFormationsForTeamSize(teamSize);
-    return forms.find((f) => f.id === myFormation.id) || forms[0];
-  });
-  const [currentOppFormation, setCurrentOppFormation] = useState<TacticalFormation>(() => {
-    const forms = getFormationsForTeamSize(teamSize);
-    return forms.find((f) => f.id === oppFormation.id) || forms[0];
-  });
+  const [currentFormation, setCurrentFormation] = useState(myFormation);
+  const [currentOppFormation, setCurrentOppFormation] = useState(oppFormation);
   const [pendingFormation, setPendingFormation] = useState<TacticalFormation | null>(null);
   const [pendingOppFormation, setPendingOppFormation] = useState<TacticalFormation | null>(null);
   const pendingFormationRef = useRef<TacticalFormation | null>(null);
@@ -554,16 +551,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     inCancelZone: boolean;
   }>({ active: false, inCancelZone: false });
 
-  useEffect(() => {
-    const forms = getFormationsForTeamSize(teamSize);
-    const matched = forms.find((f) => f.id === myFormation.id) || forms[0];
-    setCurrentFormation(matched);
-    currentFormationRef.current = matched;
-    const oppMatched = forms.find((f) => f.id === oppFormation.id) || forms[0];
-    setCurrentOppFormation(oppMatched);
-    oppFormationRef.current = oppMatched;
-  }, [myFormation, oppFormation, teamSize]);
-
   const handleUpdateSettings = useCallback((partial: Partial<GameSettings>) => {
     const updated = saveSettings(partial);
     setSettings(updated);
@@ -788,7 +775,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const disks = resetDisks(
         currentFormationRef.current.positions,
         oppFormationRef.current.positions,
-        tSize
+        tSize,
+        currentFormationRef.current.id === 'custom'
       );
       const g = gameRef.current;
       console.info('[SANTRA TETİKLENDİ] Neden:', reason, {
@@ -1010,7 +998,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         let chosenDive: 'left' | 'center' | 'right' = keeperDiveChoice ?? 'center';
         if (!keeperDiveChoice && !isTwoPlayerRef.current && defendingTeam === 1) {
           // AI keeper dive logic: guesses direction with difficulty-based accuracy
-          const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+          const activeDiff = difficultyRef.current;
           const readChance = activeDiff === 0 ? 0.25 : activeDiff === 1 ? 0.38 : 0.5;
           const actualSide: 'left' | 'center' | 'right' =
             shot.aimDirX < -0.11 ? 'left' : shot.aimDirX > 0.11 ? 'right' : 'center';
@@ -1410,7 +1398,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setArmedAbility(null);
       armedAbilityRef.current = null;
 
-      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+      const activeDiff = difficultyRef.current;
 
       // Hard AI (difficulty === 2): Automatic substitution when a bot outfield player's stamina < 45%
       if (!isTwoPlayerRef.current && activeDiff === 2 && subsRemainingBRef.current > 0) {
@@ -1500,7 +1488,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
     const prepareBotAim = () => {
       const g = gameRef.current;
-      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+      const activeDiff = difficultyRef.current;
       const decision = computeAIDecision(
         g.disks,
         1,
@@ -1549,7 +1537,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
       const shooterInRadius = canPlayerControlBall(shooterDisk, ball, PASS_CONTACT_RADIUS);
       const speed = Math.hypot(decision.vx, decision.vy) || 1;
-      const activeDiff = settingsRef.current.difficulty ?? difficultyRef.current;
+      const activeDiff = difficultyRef.current;
       const isBotClutchTime =
         activeDiff === 2 && g.matchTimer <= 45 && g.score[1] <= g.score[0];
 
@@ -1592,11 +1580,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           activeAbility: botActiveAbility,
         };
 
-        shooterDisk.vx = passDirX * 30;
-        shooterDisk.vy = passDirY * 30;
         const passSpeed = Math.min(620, distBallToTm * 1.85 + 140) * statBoost;
-        ball.vx = passDirX * passSpeed;
-        ball.vy = passDirY * passSpeed;
+        kickControlledBall(shooterDisk, ball, g.activeShotContext, passSpeed);
         if (botActiveAbility === 'curved_pass') {
           ball.spin = targetTm.x >= ball.x ? 1.45 : -1.45;
         }
@@ -1645,8 +1630,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         };
 
         const superMult = botActiveAbility === 'super_shot' ? 1.32 : 1.0;
-        shooterDisk.vx = dirX * speed * statBoost * superMult;
-        shooterDisk.vy = dirY * speed * statBoost * superMult;
+        const impulse = speed * statBoost * superMult;
+        if (g.turnMode === 'PASS_RECEIVER_ONLY' && shooterInRadius) {
+          kickControlledBall(shooterDisk, ball, g.activeShotContext, impulse);
+        } else {
+          shooterDisk.vx = dirX * impulse;
+          shooterDisk.vy = dirY * impulse;
+        }
       }
 
       // Active shooter loses -7 stamina, non-acting teammates passively recover +2 stamina
@@ -2024,7 +2014,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           setMatchTimeLeft(nextMatchSec);
         }
 
+        // Keep both goals active during human and AI turns. Respect manual
+        // aiming, a controlled pass and the keeper's own shot.
         const ball = g.disks[g.disks.length - 1];
+        for (const team of [0, 1]) {
+          const keeper = g.disks[team * tSize];
+          const inControl = g.turn === team && (
+            (g.phase === 'aim' && g.isDragging && selectedPlayerIdxRef.current === 0) ||
+            (g.phase === 'bot_aiming' && g.botDecision?.playerIndex === 0) ||
+            (g.turnMode === 'PASS_RECEIVER_ONLY' && g.passReceiverPlayerIndex === 0) ||
+            (g.phase === 'move' && g.activeShotContext?.shooterPlayerId === 0)
+          );
+          if (keeper && ball && !inControl && !g.hitstopTimer) {
+            patrolKeeper(keeper, ball, totalMatchSecondsRef.current - g.matchTimer, dt);
+          }
+        }
         if (ball) {
           if (g.turn === 0 || ball.y < CENTER_Y) {
             g.stats.possessionA += dt;
@@ -2628,7 +2632,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                 mySlotsRef.current[tSize - 1];
               setPassBanner(`✨ İSABETLİ PAS! ${rSlot.number} ${rSlot.name} — Ekstra Hamle!`);
               setStatusMessage(
-                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile tekrar oynayın!`
+                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile istediğiniz yöne vurun!`
               );
               setTimeout(() => setPassBanner(null), 1700);
               return;
@@ -2644,7 +2648,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
                 oppSlotsRef.current[tSize - 1];
               setPassBanner(`✨ İSABETLİ PAS! ${rSlot.number} ${rSlot.name} — Ekstra Hamle!`);
               setStatusMessage(
-                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile tekrar oynayın!`
+                `İsabetli pas! ${rSlot.number} ${rSlot.name} ile istediğiniz yöne vurun!`
               );
               setTimeout(() => setPassBanner(null), 1700);
               return;
@@ -2848,7 +2852,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const curArmed = armedAbilityRef.current;
 
           const passTarget =
-            curPassMode && curArmed !== 'super_shot'
+            g.turnMode !== 'PASS_RECEIVER_ONLY' && curPassMode && curArmed !== 'super_shot'
               ? findValidPassTarget(
                   g.disks,
                   activeTeam,
@@ -2862,6 +2866,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
           const shooterInRadius = canPlayerControlBall(selDisk, ball, PASS_CONTACT_RADIUS);
           const isDirectPass = Boolean(passTarget && shooterInRadius);
+          const direct = isDirectPass || (g.turnMode === 'PASS_RECEIVER_ONLY' && shooterInRadius);
           const previewSpin =
             curArmed === 'curved_pass'
               ? isDirectPass && passTarget
@@ -2878,7 +2883,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             activeTeam,
             curArmed
           );
-          const pTraj = calculateTrajectoryForecast(
+          const pTraj = direct ? [] : calculateTrajectoryForecast(
             selDisk.x,
             selDisk.y,
             aimDirX * impulse,
@@ -2895,7 +2900,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             aimDirX,
             aimDirY,
             powerRatio,
-            isDirectPass,
+            direct,
             passTarget ? g.disks[passTarget.diskIndex].x - ball.x : undefined,
             passTarget ? g.disks[passTarget.diskIndex].y - ball.y : undefined,
             previewSpin
@@ -2914,7 +2919,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             ballTrajectory: ballPred.ballTrajectory,
             willHitBall: ballPred.willHitBall,
             showShotDirection: curShowTraj,
-            anchorAtBall: false,
+            anchorAtBall: direct,
           };
         }
       }
@@ -3405,7 +3410,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const statPowerMult = (0.88 + effStats.shoot * 0.002) * staminaTierMult;
 
     // Low stamina (< 40%) introduces slight aim deviation on shots
-    if (shooterStamina < 40) {
+    if (shooterStamina < 40 && g.turnMode !== 'PASS_RECEIVER_ONLY') {
       const jitterAngle = (Math.random() - 0.5) * 0.11;
       const cosJ = Math.cos(jitterAngle);
       const sinJ = Math.sin(jitterAngle);
@@ -3421,7 +3426,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const curArmed = armedAbilityRef.current;
 
     const passTarget =
-      passModeRef.current && curArmed !== 'super_shot'
+      g.turnMode !== 'PASS_RECEIVER_ONLY' && passModeRef.current && curArmed !== 'super_shot'
         ? findValidPassTarget(
             g.disks,
             activeTeam,
@@ -3462,11 +3467,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         activeAbility: curArmed ?? undefined,
       };
 
-      disk.vx = passDirX * 30;
-      disk.vy = passDirY * 30;
       const passSpeed = Math.min(620, distBallToTm * 1.85 + 140) * staminaTierMult;
-      ball.vx = passDirX * passSpeed;
-      ball.vy = passDirY * passSpeed;
+      kickControlledBall(disk, ball, g.activeShotContext, passSpeed);
       if (curArmed === 'curved_pass') {
         ball.spin = targetTm.x >= ball.x ? 1.45 : -1.45;
       }
@@ -3479,8 +3481,6 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           activeTeam,
           curArmed
         ) * statPowerMult;
-      disk.vx = aimDirX * impulse;
-      disk.vy = aimDirY * impulse;
 
       g.activeShotContext = {
         shotTeam: activeTeam,
@@ -3498,6 +3498,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         passDisabled: !passModeRef.current,
         activeAbility: curArmed ?? undefined,
       };
+      if (g.turnMode === 'PASS_RECEIVER_ONLY' && shooterInRadius) {
+        kickControlledBall(disk, ball, g.activeShotContext, impulse);
+      } else {
+        disk.vx = aimDirX * impulse;
+        disk.vy = aimDirY * impulse;
+      }
     }
 
     // Consume armed ability if used on this shot
@@ -3601,8 +3607,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const handleRestartMatch = () => {
     const g = gameRef.current;
-    const totSecs = settings.matchDurationMinutes * 60;
-    setActiveDurationMinutes(settings.matchDurationMinutes);
+    const duration = standalone ? settings.matchDurationMinutes : activeDurationMinutes;
+    const totSecs = duration * 60;
+    setActiveDurationMinutes(duration);
     totalMatchSecondsRef.current = totSecs;
     g.score = [0, 0];
     g.matchTimer = totSecs;
@@ -3624,6 +3631,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       mvpTeamName: '',
       mvpReason: '',
     };
+    currentFormationRef.current = myFormation;
+    setCurrentFormation(myFormation);
     pendingFormationRef.current = null;
     pendingOppFormationRef.current = null;
     setPendingFormation(null);
@@ -4118,7 +4127,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
               <h3>2 · Çek ve bırak</h3>
               <p>Hedefin tersine çekip bırak. Daha uzun çekiş daha güçlü bir vuruş yapar. Parmağını başladığın yere getirerek iptal edebilirsin.</p>
               <h3>3 · Pas hedefini izle</h3>
-              <p>{passMode ? 'Çift çizgi pas hedefini gösterir. Pas tamamlanırsa ek vuruşu yalnızca topu alan oyuncu yapar.' : 'Ek pas hakkı bu maçta kapalı.'}</p>
+              <p>{passMode ? 'Çift çizgi pas hedefini gösterir. Pası alan oyuncuyla istediğin yöne vurabilirsin.' : 'Ek pas hakkı bu maçta kapalı.'}</p>
+              <p>Kaleciler kale önünde sağa sola hareket eder. Kaleciyi seçip pas verebilir veya şut çekebilirsin.</p>
               <p>İki parmakla yakınlaştırabilir, kamera düğmesiyle açıyı değiştirebilirsin.</p>
               <button
                 onClick={dismissTutorial}

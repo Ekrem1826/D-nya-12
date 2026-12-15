@@ -108,6 +108,7 @@ export interface ShotTrackingContext {
   passDisabled?: boolean;
   activeAbility?: ActiveAbilityId | null;
   isPenaltyMode?: boolean;
+  releasingBall?: boolean;
 }
 
 /**
@@ -451,7 +452,8 @@ export function setupPenaltyKickDisks(
 export function resetDisks(
   formationA?: [number, number][],
   formationB?: [number, number][],
-  playersPerTeam?: number
+  playersPerTeam?: number,
+  preserveHomePositions = false
 ): Disk[] {
   const inferredSize =
     playersPerTeam ??
@@ -534,10 +536,12 @@ export function resetDisks(
           const overlap = minDist - dist;
           const nx = dx / dist;
           const ny = dy / dist;
-          p1.x -= nx * overlap * 0.5;
-          p1.y -= ny * overlap * 0.5;
-          p2.x += nx * overlap * 0.5;
-          p2.y += ny * overlap * 0.5;
+          // In a custom lineup, resolve cross-team clashes on the opponent's side.
+          const share = preserveHomePositions && i < teamSize && j >= teamSize ? 0 : 0.5;
+          p1.x -= nx * overlap * share;
+          p1.y -= ny * overlap * share;
+          p2.x += nx * overlap * (1 - share);
+          p2.y += ny * overlap * (1 - share);
         }
       }
     }
@@ -617,6 +621,45 @@ const GOAL_POSTS: [number, number][] = [
 export const WALL_BOUNCE_RETENTION = 0.75;
 // Footballers retain 82% of their speed and reflect optically (angle of incidence === angle of reflection) off sidelines & goal-lines
 export const PLAYER_WALL_BOUNCE_RETENTION = 0.82;
+
+// Patrol is positional. It must never keep the turn alive in areDisksMoving.
+// A displaced keeper jogs back instead of snapping to the goal after a kick.
+export function patrolKeeper(keeper: Disk, ball: Disk, elapsed: number, dt: number) {
+  if (Math.hypot(keeper.vx, keeper.vy) > 12) return;
+  const top = keeper.teamIndex === 1;
+  const homeY = top ? PITCH_TOP + 26 : PITCH_BOTTOM - 26;
+  const tracking = (top ? -ball.vy : ball.vy) > 40;
+  const offset = Math.sin(elapsed * 2.8) * 32 * (top ? 1 : -1);
+  const targetX = CENTER_X + (tracking
+    ? Math.max(-48, Math.min(48, (ball.x - CENTER_X) * 0.6 + offset * 0.25))
+    : offset);
+  const dx = targetX - keeper.x;
+  const dy = homeY - keeper.y;
+  const step = Math.min(1, 125 * dt / (Math.hypot(dx, dy) || 1));
+  const x = keeper.x + dx * step;
+  const y = keeper.y + dy * step;
+  // Waiting for a turn must not cause a new ball contact.
+  if (Math.hypot(ball.vx, ball.vy) < 12 && Math.hypot(ball.x - x, ball.y - y) < keeper.r + ball.r &&
+      Math.hypot(ball.x - x, ball.y - y) < Math.hypot(ball.x - keeper.x, ball.y - keeper.y)) return;
+  keeper.x = x;
+  keeper.y = y;
+}
+
+// The receiver controls the ball at their feet. Keep its real position, even
+// next to a wall, and let it clear the kicking foot before testing self-contact.
+export function kickControlledBall(player: Disk, ball: Disk, shot: ShotTrackingContext, speed: number) {
+  shot.shooterTouchedBall = true;
+  shot.lastTouchTeam = shot.shotTeam;
+  shot.lastTouchPlayerId = shot.shooterPlayerId;
+  shot.releasingBall = true;
+  player.animState = shot.shotType === 'pass' ? 'pass' : 'kick';
+  player.animTimer = player.animState === 'pass' ? 0.35 : 0.48;
+  player.vx = shot.aimDirX * 30;
+  player.vy = shot.aimDirY * 30;
+  ball.vx = shot.aimDirX * Math.min(MAX_BALL_SPEED, speed);
+  ball.vy = shot.aimDirY * Math.min(MAX_BALL_SPEED, speed);
+  ball.spin = shot.activeAbility === 'curved_pass' ? (player.x < CENTER_X ? 3.6 : -3.6) : 0;
+}
 
 export function physicsStep(
   disks: Disk[],
@@ -710,6 +753,20 @@ export function physicsStep(
 
   const isPenaltyMode = Boolean(shotContext?.isPenaltyMode);
 
+  let releasingPlayer: Disk | undefined;
+  if (shotContext?.releasingBall) {
+    const p = disks[shotContext.shotTeam * getTeamSizeFromDisks(disks) + shotContext.shooterPlayerId];
+    const dx = ball.x - p.x;
+    const dy = ball.y - p.y;
+    if (dx * shotContext.aimDirX + dy * shotContext.aimDirY >= p.r + ball.r ||
+        ball.vx * shotContext.aimDirX + ball.vy * shotContext.aimDirY <= 0 ||
+        shotContext.lastTouchTeam !== shotContext.shotTeam ||
+        shotContext.lastTouchPlayerId !== shotContext.shooterPlayerId) {
+      shotContext.releasingBall = false;
+    } else {
+      releasingPlayer = p;
+    }
+  }
   const SOLVER_ITERATIONS = 8;
 
   for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
@@ -717,7 +774,7 @@ export function physicsStep(
       const pinchingPlayers: { disk: Disk; dist: number }[] = [];
       for (let i = 0; i < disks.length - 1; i++) {
         const p = disks[i];
-        if (p.ball) continue;
+        if (p.ball || p === releasingPlayer) continue;
         const dist = Math.hypot(p.x - ball.x, p.y - ball.y);
         if (dist <= p.r + ball.r + 4.5) {
           pinchingPlayers.push({ disk: p, dist });
@@ -765,6 +822,7 @@ export function physicsStep(
       for (let j = i + 1; j < disks.length; j++) {
         const a = disks[i];
         const b = disks[j];
+        if (a === releasingPlayer && b.ball) continue;
 
         let dx = b.x - a.x;
         let dy = b.y - a.y;
@@ -943,7 +1001,8 @@ export function physicsStep(
                     playerDisk.animTimer = 0.48;
                   }
                 } else {
-                  if (isPenaltyMode && playerDisk.roleId === 1 && isKeeperInOwnPenaltyBox(playerDisk)) {
+                  if (playerDisk.roleId === 1 && isKeeperInOwnPenaltyBox(playerDisk) &&
+                      (isPenaltyMode || (shotContext && shotContext.shotTeam !== playerDisk.teamIndex))) {
                     playerDisk.animState = 'save';
                     playerDisk.animTimer = 0.45;
                     keeperSave = true;
