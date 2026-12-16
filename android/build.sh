@@ -27,3 +27,8 @@ fi
 "$TOOLS/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android \
     --key-pass pass:android --out mobile/Fiske-Futbol-debug.apk "$tmp/aligned.apk"
 "$TOOLS/apksigner" verify --verbose mobile/Fiske-Futbol-debug.apk
+
+# Verify the installed package and the fully qualified launcher after packaging.
+info=$("$TOOLS/aapt2" dump badging mobile/Fiske-Futbol-debug.apk)
+grep -F "package: name='com.ekrem1826.fiskefutbol.v2'" <<< "$info"
+grep -F "launchable-activity: name='com.ekrem1826.fiskefutbol.GameActivity'" <<< "$info"

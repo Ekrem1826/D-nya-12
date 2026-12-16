@@ -14,7 +14,7 @@ Kaleciler kale önünde sağa sola adım atar. İsabetli pasın ardından topu a
 
 GitHub Actions içindeki **Fiske Mobil** çalışmasının **Fiske-Futbol-Android** paketini indir ve ZIP'i aç.
 
-- **Fiske-Futbol-debug.apk** doğrudan telefon testi içindir. Paket kimliği `com.ekrem1826.fiskefutbol` olarak ayarlandı.
+- **Fiske-Futbol-debug.apk** doğrudan telefon testi içindir. Telefonda **Fiske Futbol 2** adıyla görünür. Paket kimliği `com.ekrem1826.fiskefutbol.v2` olduğu için ilk sürümle yan yana kurulabilir. İlk sürümün kayıtları eski uygulamada kalır.
 - **index.html** AppMint gibi tek HTML alan araçlar içindir. JavaScript, DOM depolama, donanım hızlandırma ve WebGL 2 açık olmalı. Bu sayfa stil ve kodu içerir. Kaynak dizindeki `index.html` ise geliştirme girişidir.
 - **Mobile-screens** ayrı bir pakettir. Otomatik tarayıcı testinde alınan ekran görüntülerini içerir.
 
